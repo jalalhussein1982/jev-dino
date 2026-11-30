@@ -26,7 +26,7 @@ import {
 import { MAX_DECISIONS_PER_RUN } from '../supabase/functions/jev-decision/contract'
 import { render, logo } from './art'
 import { LEVELS, SPEEDS, takeoffGaps, World } from './physics'
-import { Run, csv, margin, summaries } from './run'
+import { Run, csv, followed, lossCause, margin, summaries } from './run'
 import type { Row, Mode } from './run'
 import { liveAdapter, unlock } from './api'
 import '@fontsource/geist/latin-400.css'
@@ -37,7 +37,7 @@ import '@fontsource/space-mono/latin-400.css'
 import '@fontsource/space-mono/latin-700.css'
 import './style.css'
 
-const decisionLimits = [4, 16, 48, 64, MAX_DECISIONS_PER_RUN]
+const decisionLimits = [4, 16, 64, 256, MAX_DECISIONS_PER_RUN]
 const ms = (n?: number) => (n === undefined ? '—' : Math.round(n) + ' ms')
 const pad = (n: number) => String(n).padStart(2, '0')
 const seedText = (n: number) => n.toString(16).toUpperCase().padStart(8, '0')
@@ -95,6 +95,13 @@ function Guide() {
         validates the answer. <b>Acted in</b> ends on the tick that consumes it.
       </p>
       <p>
+        <b>Briefing</b> is the answer Jev’s own briefing gives: JUMP when this
+        reply passes the cactus nearer the jump apex than the next reply would.
+        A collision counts as <b>judgment</b> when Jev went against its
+        briefing while a clearing option remained, and as <b>timing</b> when
+        Jev followed it and the reply still arrived at the wrong moment.
+      </p>
+      <p>
         <b>Jump margin</b> estimates time before the last safe takeoff. An early
         jump uses the first safe tick. Precision is one physics tick (8.33 ms).
       </p>
@@ -150,6 +157,10 @@ function Bench({ run }: { run: Run }) {
     last = observed.at(-1)
   const obstacle = run.world.obstacle
   const gaps = takeoffGaps(obstacle)
+  const total = (
+    k: 'answered' | 'followed' | 'judgmentLosses' | 'timingLosses',
+  ) => groups.reduce((n, g) => n + g[k], 0)
+  const cause = lossCause(run, obstacle)
   return (
     <section className="panel summary">
       <div className="panel-title">
@@ -166,6 +177,14 @@ function Bench({ run }: { run: Run }) {
           </b>{' '}
           cacti cleared
         </span>
+        {run.mode === 'jev' && (
+          <span>
+            <b>
+              {total('followed')} / {total('answered')}
+            </b>{' '}
+            answers followed the briefing
+          </span>
+        )}
         <span>
           <b>{run.world.speed} px/s</b> fastest
         </span>
@@ -184,6 +203,10 @@ function Bench({ run }: { run: Run }) {
             : `Takeoff gap was ${gaps.actual.toFixed(1)} px.`}{' '}
           Safe takeoff gaps were {gaps.closest.toFixed(1)}–
           {gaps.farthest.toFixed(1)} px, measured from the dinosaur’s nose.
+          {run.mode === 'jev' &&
+            (cause === 'judgment'
+              ? ' Jev went against its briefing for this cactus while a clearing option remained.'
+              : ' Jev followed its briefing for this cactus, so reply timing lost it.')}
         </p>
       )}
       <div className="scroll-table">
@@ -198,6 +221,8 @@ function Bench({ run }: { run: Run }) {
                 'P95 API',
                 'Avg. safe window',
                 'Cleared / tried',
+                'Followed briefing',
+                'Lost: judgment · timing',
               ].map((h) => (
                 <th key={h}>{h}</th>
               ))}
@@ -216,6 +241,10 @@ function Bench({ run }: { run: Run }) {
                 <td>{ms(g.windowMs)}</td>
                 <td>
                   {g.cleared} / {g.attempted}
+                </td>
+                <td>{g.answered ? `${g.followed} / ${g.answered}` : '—'}</td>
+                <td>
+                  {g.judgmentLosses} · {g.timingLosses}
                 </td>
               </tr>
             ))}
@@ -298,6 +327,7 @@ function DecisionLog({ runs, current }: { runs: Run[]; current: Run | null }) {
                 <tr>
                   {[
                     'Decision',
+                    'Briefing',
                     'Cactus',
                     'Level',
                     'Jev API',
@@ -321,6 +351,16 @@ function DecisionLog({ runs, current }: { runs: Run[]; current: Run | null }) {
                         <b className={r.action === 'JUMP' ? 'mint-text' : ''}>
                           {r.action ?? '—'}
                         </b>
+                      </td>
+                      <td
+                        className={followed(r) === false ? 'off-text' : ''}
+                        title={
+                          r.briefed &&
+                          `Lowest spare: JUMP ${r.jumpSparePx} px, WAIT ${r.waitSparePx} px`
+                        }
+                      >
+                        {r.briefed ?? '—'}
+                        {followed(r) === false ? ' · overruled' : ''}
                       </td>
                       <td>{pad(r.obstacleId)}</td>
                       <td>{pad(r.level)}</td>
@@ -374,7 +414,7 @@ function App() {
     [draft, setDraft] = useState('')
   const [error, setError] = useState(''),
     [loading, setLoading] = useState(false),
-    [limit, setLimit] = useState(48)
+    [limit, setLimit] = useState(MAX_DECISIONS_PER_RUN)
   const [view, setView] = useState<'console' | 'history'>('console')
   const [, refresh] = useState(0)
   const canvas = useRef<HTMLCanvasElement>(null),
@@ -707,7 +747,8 @@ function App() {
                   ? (last.actedMs !== undefined
                       ? 'Acted in ' + ms(last.actedMs)
                       : last.outcome) +
-                    (last.action === 'JUMP' ? ' · ' + margin(last) : '')
+                    (last.action === 'JUMP' ? ' · ' + margin(last) : '') +
+                    (followed(last) === false ? ' · against briefing' : '')
                   : last.detail || 'Awaiting Jev response'
                 : run?.mode === 'human'
                   ? 'Human control'

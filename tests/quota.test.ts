@@ -4,7 +4,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { readFileSync, readdirSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 
-test('migration enforces operator access, sequencing, concurrency, rates and finite budgets', async () => {
+test('migration enforces operator access, sequencing, concurrency, rates and the run cap without a daily budget', async () => {
   const db = new PGlite()
   try {
     await db.exec(
@@ -38,43 +38,37 @@ test('migration enforces operator access, sequencing, concurrency, rates and fin
     assert.equal(await admit(run, 1), 'sequence')
     assert.equal(await admit(run, 2), 'in_flight')
     await db.query('select public.jev_finish($1,1)', [run])
-    for (let i = 2; i <= 4; i++) {
+    // Ten per run per second covers a 150 ms run with retries.
+    for (let i = 2; i <= 10; i++) {
       assert.equal(await admit(run, i), 'ok')
       await db.query('select public.jev_finish($1,$2)', [run, i])
     }
-    assert.equal(await admit(run, 5), 'rate')
-    for (let i = 0; i < 4; i++) assert.equal(await admit(randomUUID(), 1), 'ok')
+    assert.equal(await admit(run, 11), 'rate')
+    // Twenty per second project-wide lets two such runs share the project.
+    for (let i = 0; i < 10; i++)
+      assert.equal(await admit(randomUUID(), 1), 'ok')
     assert.equal(await admit(randomUUID(), 1), 'rate')
     await db.exec('reset role; truncate jev_private.admissions')
     await db.query(
-      "insert into jev_private.admissions select $1,i,now()-interval '1 minute',true from generate_series(1,48) i",
+      "insert into jev_private.admissions select $1,i,now()-interval '1 minute',true from generate_series(1,799) i",
       [run],
     )
-    for (let seq = 49; seq <= 128; seq++) {
-      assert.equal(await admit(run, seq), 'ok')
-      // Age each admission so the independent per-second limit doesn't apply.
-      await db.query(
-        "update jev_private.admissions set admitted_at=now()-interval '1 minute', finished=true where run_id=$1 and seq=$2",
-        [run, seq],
-      )
-    }
-    assert.equal(await admit(run, 129), 'run_budget')
+    assert.equal(await admit(run, 800), 'ok')
+    await db.query('select public.jev_finish($1,800)', [run])
+    assert.equal(await admit(run, 801), 'run_budget')
     await assert.rejects(
       db.query(
-        'insert into jev_private.admissions values ($1,129,now(),true)',
+        'insert into jev_private.admissions values ($1,801,now(),true)',
         [run],
       ),
       /check constraint/,
     )
+    // No daily or lifetime budget: earlier days' and today's volume admit.
     await db.exec('truncate jev_private.admissions')
     await db.exec(
-      "insert into jev_private.admissions select gen_random_uuid(),1,date_trunc('day',now(),'UTC'),true from generate_series(1,400)",
+      "insert into jev_private.admissions select gen_random_uuid(),1,date_trunc('day',now(),'UTC'),true from generate_series(1,5000); insert into jev_private.admissions select gen_random_uuid(),1,now()-interval '2 days',true from generate_series(1,5000)",
     )
-    assert.equal(await admit(randomUUID(), 1), 'total_budget')
-    await db.exec(
-      "update jev_private.admissions set admitted_at=now()-interval '2 days'; insert into jev_private.admissions select gen_random_uuid(),1,now()-interval '2 days',true from generate_series(1,1600)",
-    )
-    assert.equal(await admit(randomUUID(), 1), 'total_budget')
+    assert.equal(await admit(randomUUID(), 1), 'ok')
   } finally {
     await db.close()
   }

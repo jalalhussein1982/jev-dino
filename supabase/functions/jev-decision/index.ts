@@ -97,10 +97,11 @@ Deno.serve(async (req) => {
     const ids = { p_run: query.runId, p_seq: query.seq }
     const admission = { ...ids, p_digest }
     let admitted = await rpc('jev_admit', admission)
-    if (admitted === 'in_flight') {
-      // A previous answer can reach the browser while its release is committing.
-      // Rechecking admission still passes through the same atomic server limits.
-      await new Promise((resolve) => setTimeout(resolve, 80))
+    // A previous answer can reach the browser while its release is committing,
+    // and at 150 ms the next request follows that answer at once. Rechecking
+    // admission still passes through the same atomic server limits.
+    for (let retry = 0; admitted === 'in_flight' && retry < 3; retry++) {
+      await new Promise((resolve) => setTimeout(resolve, 60))
       admitted = await rpc('jev_admit', admission)
     }
     if (admitted === 'locked') return locked()

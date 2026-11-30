@@ -1,6 +1,9 @@
 import { frontGap, HZ, SPEEDS, STEP_MS, takeoffGaps, World } from './physics'
+import type { Obstacle } from './physics'
 import {
-  DECISION_INTERVAL_S,
+  briefedChoice,
+  DECISION_INTERVAL_MS,
+  type Action,
   type Answer,
   type Query,
 } from '../supabase/functions/jev-decision/contract'
@@ -26,6 +29,12 @@ export interface Row {
   atTick?: number
   atEnd?: string
   detail?: string
+  // What the briefing's own comparison chose for this snapshot, the lower
+  // spare height of each option, and whether any option could still clear.
+  briefed?: Action
+  jumpSparePx?: number
+  waitSparePx?: number
+  stakes?: boolean
 }
 export class DecisionError extends Error {
   constructor(
@@ -35,7 +44,7 @@ export class DecisionError extends Error {
     super(message)
   }
 }
-export const SAMPLE_MS = DECISION_INTERVAL_S * 1000
+export const SAMPLE_MS = DECISION_INTERVAL_MS
 // Recent consumed decisions that set the briefing's timeline origin.
 export const DELAY_SAMPLES = 5
 export class Run {
@@ -175,7 +184,7 @@ export class Run {
     this.nextSample = now + SAMPLE_MS
     this.busy = pending
     this.rows.push(pending)
-    const state = w.snapshot()
+    const state = { ...w.snapshot(), decisionIntervalMs: SAMPLE_MS }
     // Slow outliers (a cold connection, a provider stall) are common and fast
     // ones are not, and overstating the delay makes Jev jump early. The lower
     // median ignores up to half the samples on the slow side, including the
@@ -184,6 +193,13 @@ export class Run {
     if (delay !== undefined && delay <= 10) {
       state.previousRoundTrip = { source: 'decision', seconds: delay }
     }
+    const briefed = briefedChoice(state)
+    Object.assign(pending, {
+      briefed: briefed.action,
+      jumpSparePx: briefed.jumpSparePx,
+      waitSparePx: briefed.waitSparePx,
+      stakes: briefed.stakes,
+    })
     void this.request(pending, {
       runId: this.id,
       seq,
@@ -209,6 +225,26 @@ export function margin(r?: Row) {
   const n = Math.round(Math.abs(r.marginMs))
   return r.marginMs < 0 ? `late by ${n} ms` : `${n} ms to spare`
 }
+// Whether Jev's answer matched its briefing's comparison.
+export function followed(r: Row) {
+  return r.action === undefined ? undefined : r.action === r.briefed
+}
+// A departure that mattered: Jev chose against the briefing while one of the
+// two options could still clear the cactus.
+export function misjudged(r: Row) {
+  return followed(r) === false && !!r.stakes
+}
+// A collision is Jev's judgment if an acted-on answer for that cactus
+// misjudged it. Otherwise Jev did what its briefing said, and the reply's
+// timing (delay estimate, latency or reply spacing) lost the cactus.
+export function lossCause(run: Run, o: Obstacle) {
+  if (o.outcome !== 'collision') return undefined
+  return run.rows.some(
+    (r) => r.obstacleId === o.id && r.outcome === 'applied' && misjudged(r),
+  )
+    ? 'judgment'
+    : 'timing'
+}
 export function summaries(run: Run) {
   return Array.from(new Set(run.world.obstacles.map((o) => o.level))).map(
     (level) => {
@@ -219,6 +255,7 @@ export function summaries(run: Run) {
       const obs = run.world.obstacles.filter(
         (o) => o.level === level && o.outcome !== 'ahead',
       )
+      const answered = rows.filter((r) => followed(r) !== undefined)
       const n = samples.length
       return {
         level,
@@ -228,6 +265,11 @@ export function summaries(run: Run) {
         p95: n ? samples[Math.ceil(n * 0.95) - 1] : undefined,
         cleared: obs.filter((o) => o.outcome === 'cleared').length,
         attempted: obs.length,
+        answered: answered.length,
+        followed: answered.filter((r) => followed(r)).length,
+        judgmentLosses: obs.filter((o) => lossCause(run, o) === 'judgment')
+          .length,
+        timingLosses: obs.filter((o) => lossCause(run, o) === 'timing').length,
         windowMs: obs.length
           ? obs.reduce(
               (v, o) => v + (o.lastSafe - o.firstSafe + 1) * STEP_MS,
@@ -268,6 +310,12 @@ export function csv(run: Run) {
     'closest_safe_takeoff_gap_px',
     'farthest_safe_takeoff_gap_px',
     'obstacle_last_takeoff_tick',
+    'briefed_action',
+    'followed_briefing',
+    'briefed_jump_lowest_spare_px',
+    'briefed_wait_lowest_spare_px',
+    'briefing_had_stakes',
+    'obstacle_loss_cause',
   ]
   const records: unknown[][] = []
   for (const o of run.world.obstacles) {
@@ -303,6 +351,12 @@ export function csv(run: Run) {
         gaps.closest,
         gaps.farthest,
         o.lastTakeoffTick,
+        r?.briefed,
+        r ? followed(r) : undefined,
+        r?.jumpSparePx,
+        r?.waitSparePx,
+        r?.stakes,
+        lossCause(run, o),
       ])
     }
   }

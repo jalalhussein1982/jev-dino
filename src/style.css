@@ -629,6 +629,9 @@ tbody tr:last-child td {
 .mint-text {
   color: var(--mint);
 }
+.off-text {
+  color: #f8afb1;
+}
 .summary {
   margin-top: 16px;
 }

@@ -1,4 +1,10 @@
-export const MAX_DECISIONS_PER_RUN = 128
+// Jev answers at most once per interval with one request in flight, so the next
+// takeoff opportunity after a reply is at least this far away.
+export const DECISION_INTERVAL_MS = 150
+// Pages from before the interval was sent sampled every 300 ms.
+const LEGACY_INTERVAL_MS = 300
+// A run lasts at most 120 s, so it can never need more decisions than this.
+export const MAX_DECISIONS_PER_RUN = (120 * 1000) / DECISION_INTERVAL_MS
 
 export type Action = 'JUMP' | 'WAIT'
 export interface DelaySample {
@@ -16,8 +22,10 @@ export interface Snapshot {
   jumpVelocityPxS: number
   gravityPxS2: number
   // Seconds from snapshot to the physics tick that consumed earlier answers,
-  // as the median of recent decisions. The wire name predates the median.
+  // as the lower median of recent decisions. The wire name predates that.
   previousRoundTrip?: DelaySample
+  // The browser's sampling interval; absent from pages that sampled at 300 ms.
+  decisionIntervalMs?: number
 }
 export interface Query {
   runId: string
@@ -52,7 +60,13 @@ export function validQuery(input: unknown): input is Query {
     between(q.obstacleId, 1, 15) &&
     !!s &&
     typeof s === 'object' &&
-    Object.keys(s).length === (s.previousRoundTrip === undefined ? 9 : 10) &&
+    Object.keys(s).length ===
+      9 +
+        Number(s.previousRoundTrip !== undefined) +
+        Number(s.decisionIntervalMs !== undefined) &&
+    (s.decisionIntervalMs === undefined ||
+      (Number.isInteger(s.decisionIntervalMs) &&
+        between(s.decisionIntervalMs, 100, 1000))) &&
     (s.previousRoundTrip === undefined ||
       (s.previousRoundTrip !== null &&
         typeof s.previousRoundTrip === 'object' &&
@@ -80,10 +94,6 @@ export function feetHeightAtSeconds(
 ) {
   return Math.max(0, velocity * t - 0.5 * gravity * t * t)
 }
-
-// Jev answers at most once per interval with one request in flight, so the next
-// takeoff opportunity after this reply is at least this far away.
-export const DECISION_INTERVAL_S = 0.3
 
 const px = (n: number) => Math.round(n * 100) / 100
 const sec = (n: number) => Math.round(n * 1000) / 1000
@@ -115,10 +125,14 @@ function takeoffAt(state: Snapshot, frontGap: number, takeoff: number) {
   }
 }
 
-export function systemOneBody(model: string, state: Snapshot) {
+// The two candidate takeoffs Jev weighs, keyed by the choice that leads to
+// each. Lowest spare height at either cactus edge peaks when the cactus passes
+// under the jump apex, which is the middle of the safe takeoff window, so
+// comparing the two picks whichever reply lands nearer that middle.
+function briefing(state: Snapshot) {
   // Older pages sent unlock latency. It may include a cold start/preflight
   // and is not representative of a decision.
-  const { previousRoundTrip: observed, ...physics } = state
+  const observed = state.previousRoundTrip
   const measured =
     observed?.source === 'decision' ? observed.seconds : undefined
   // Without a sample, start the timeline at capture. Overstating the delay
@@ -126,7 +140,40 @@ export function systemOneBody(model: string, state: Snapshot) {
   // can only make Jev wait, and that reply measures the delay.
   const delay = measured ?? 0
   const frontGap = state.distancePx - state.speedPxS * delay
-  const next = Math.max(DECISION_INTERVAL_S, delay)
+  const interval = (state.decisionIntervalMs ?? LEGACY_INTERVAL_MS) / 1000
+  const next = Math.max(interval, delay)
+  return {
+    measured,
+    frontGap,
+    options: {
+      JUMP: takeoffAt(state, frontGap, 0),
+      WAIT: takeoffAt(state, frontGap, next),
+    },
+  }
+}
+
+// The answer the briefing's own comparison gives, so a run can tell Jev's
+// judgment apart from timing it cannot control. `stakes` is false when
+// neither option clears the cactus, where no answer can save it.
+export function briefedChoice(state: Snapshot) {
+  const { JUMP, WAIT } = briefing(state).options
+  return {
+    action: (JUMP.lowestSparePx > WAIT.lowestSparePx
+      ? 'JUMP'
+      : 'WAIT') as Action,
+    jumpSparePx: JUMP.lowestSparePx,
+    waitSparePx: WAIT.lowestSparePx,
+    stakes: Math.max(JUMP.lowestSparePx, WAIT.lowestSparePx) > 0,
+  }
+}
+
+export function systemOneBody(model: string, state: Snapshot) {
+  const {
+    previousRoundTrip: _delay,
+    decisionIntervalMs: _interval,
+    ...physics
+  } = state
+  const { measured, frontGap, options } = briefing(state)
   return {
     model,
     state: {
@@ -136,15 +183,8 @@ export function systemOneBody(model: string, state: Snapshot) {
       timelineOrigin:
         measured === undefined
           ? 'capture time; no delay sample yet'
-          : 'estimated reply arrival (median of recent decisions)',
-      // The two candidate takeoffs, keyed by the choice that leads to each.
-      // Lowest spare height at either cactus edge peaks when the cactus passes
-      // under the jump apex, which is the middle of the safe takeoff window.
-      // Comparing the two picks whichever reply lands nearer that middle.
-      takeoffIfYouChoose: {
-        JUMP: takeoffAt(state, frontGap, 0),
-        WAIT: takeoffAt(state, frontGap, next),
-      },
+          : 'estimated reply arrival (lower median of recent decisions)',
+      takeoffIfYouChoose: options,
     },
     questions: {
       action: {

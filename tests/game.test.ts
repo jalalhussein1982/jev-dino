@@ -11,13 +11,25 @@ import {
   STEP_MS,
   takeoffGaps,
 } from '../src/physics'
-import { DecisionError, Run, csv, margin, summaries } from '../src/run'
+import {
+  DecisionError,
+  Run,
+  csv,
+  followed,
+  lossCause,
+  margin,
+  summaries,
+} from '../src/run'
 import {
   parseProvider,
   systemOneBody,
   validQuery,
 } from '../supabase/functions/jev-decision/contract'
-import type { Answer, Query } from '../supabase/functions/jev-decision/contract'
+import type {
+  Action,
+  Answer,
+  Query,
+} from '../supabase/functions/jev-decision/contract'
 
 test('seeded courses replay and all levels narrow the safe takeoff window', () => {
   for (let seed = 1; seed <= 24; seed++) {
@@ -114,9 +126,15 @@ test('one in flight, moving world, measured WAIT and next-tick JUMP', async () =
   h.advance(1)
   const q = h.requests[0]
   assert(validQuery(q))
-  for (const seq of [49, 64, 65, 128]) assert(validQuery({ ...q, seq }))
-  assert(!validQuery({ ...q, seq: 129 }))
+  for (const seq of [49, 128, 129, 800]) assert(validQuery({ ...q, seq }))
+  assert(!validQuery({ ...q, seq: 801 }))
   assert(!validQuery({ ...q, state: { ...q.state, ideal: 'WAIT' } }))
+  // The interval is explicit; pages that predate it omit it and mean 300 ms.
+  assert.equal(q.state.decisionIntervalMs, 150)
+  const { decisionIntervalMs: _, ...legacy } = q.state
+  assert(validQuery({ ...q, state: legacy }))
+  for (const decisionIntervalMs of [50, 150.5, 2000])
+    assert(!validQuery({ ...q, state: { ...q.state, decisionIntervalMs } }))
   const distance = q.state.distancePx
   h.run.input()
   h.advance(15)
@@ -458,8 +476,9 @@ test('decision scene scales horizontal travel with speed and samples the same ar
 async function idealJev(
   seed: number,
   level: number,
-  latencyMs: (seq: number) => number,
+  latencyMs: (seq: number, action: Action) => number,
   carried: readonly number[] = [],
+  choose = (rule: Action): Action => rule,
 ) {
   let now = 0
   const queries: Query[] = []
@@ -472,10 +491,12 @@ async function idealJev(
       queries.push(q)
       const { JUMP, WAIT } = systemOneBody('test', q.state).state
         .takeoffIfYouChoose
-      const action = JUMP.lowestSparePx > WAIT.lowestSparePx ? 'JUMP' : 'WAIT'
+      const action = choose(
+        JUMP.lowestSparePx > WAIT.lowestSparePx ? 'JUMP' : 'WAIT',
+      )
       return new Promise<Answer>((yes) => {
         pending = {
-          due: now + latencyMs(q.seq),
+          due: now + latencyMs(q.seq, action),
           resolve: () => yes({ ...q, action, model: 'test-only', apiMs: 0 }),
         }
       })
@@ -519,8 +540,9 @@ test('following the briefing takes off on the reply nearest the middle of the sa
       assert(attempted.length > 0)
       for (const o of attempted) {
         const middle = (o.firstSafe + o.lastSafe) / 2
-        // Replies are consumed about 36 ticks apart, so the nearest one is
-        // within half of that. Levels 1-4 leave at least 19 ticks either side.
+        // At a 250 ms round trip replies are consumed about 31 ticks apart,
+        // so the nearest is within half of that. Levels 1-4 leave at least 19
+        // ticks either side.
         assert(o.lastTakeoffTick !== undefined)
         assert(Math.abs(o.lastTakeoffTick - middle) <= 20)
         if (o.level <= 4) assert.equal(o.outcome, 'cleared')
@@ -563,4 +585,61 @@ test('an unmeasured first reply never jumps early at Overdrive', async () => {
       assert(first.lastTakeoffTick! >= first.firstSafe)
     }
   }
+})
+
+test('runs attribute each collision to Jev’s judgment or to reply timing', async () => {
+  // A Jev that never jumps overrules a briefing that says JUMP while a
+  // clearing option remains.
+  const stubborn = await idealJev(0xca542946, 1, () => 250, [], () => 'WAIT')
+  const first = stubborn.run.world.obstacles[0]
+  assert.equal(first.outcome, 'collision')
+  assert.equal(lossCause(stubborn.run, first), 'judgment')
+  assert(
+    stubborn.run.rows.some(
+      (r) => r.briefed === 'JUMP' && r.stakes && followed(r) === false,
+    ),
+  )
+  assert.deepEqual(
+    [
+      summaries(stubborn.run)[0].judgmentLosses,
+      summaries(stubborn.run)[0].timingLosses,
+    ],
+    [1, 0],
+  )
+  // A Jev that follows its briefing, but whose JUMP reply stalls until the
+  // cactus arrives, loses it to timing.
+  const stalled = await idealJev(0xca542946, 1, (_, action) =>
+    action === 'JUMP' ? 900 : 250,
+  )
+  const lost = stalled.run.world.obstacles[0]
+  assert.equal(lost.outcome, 'collision')
+  assert.equal(lost.lastTakeoffTick, undefined)
+  assert.equal(lossCause(stalled.run, lost), 'timing')
+  const level = summaries(stalled.run)[0]
+  assert.equal(level.followed, level.answered)
+  assert.deepEqual([level.judgmentLosses, level.timingLosses], [0, 1])
+  const table = csv(stalled.run)
+  assert.match(
+    table.split('\r\n')[0],
+    /"followed_briefing".*"obstacle_loss_cause"/,
+  )
+  assert.match(table, /"WAIT","true","[-\d.]+","[-\d.]+","true","timing"/)
+})
+
+test('the briefing times the WAIT option by the interval the page samples at', () => {
+  const s = new World(7, 3).snapshot()
+  const waitAfter = (decisionIntervalMs?: number, seconds = 0.1) => {
+    const body = systemOneBody('test', {
+      ...s,
+      previousRoundTrip: { source: 'decision', seconds },
+      ...(decisionIntervalMs === undefined ? {} : { decisionIntervalMs }),
+    })
+    assert(!('decisionIntervalMs' in body.state.snapshot))
+    return body.state.takeoffIfYouChoose.WAIT.takeoffAfterSeconds
+  }
+  assert.equal(waitAfter(150), 0.15)
+  // Pages without the field sampled every 300 ms.
+  assert.equal(waitAfter(undefined), 0.3)
+  // A reply slower than the interval sets the spacing instead.
+  assert.equal(waitAfter(150, 0.4), 0.4)
 })
