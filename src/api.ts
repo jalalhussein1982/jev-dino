@@ -16,7 +16,9 @@ async function call(pass: string, body?: unknown) {
       headers: {
         apikey: key,
         'x-operator-pass': pass,
-        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        // Invoke beside the quota database; unlock also warms the decision preflight.
+        'x-region': 'eu-central-1',
+        'Content-Type': 'application/json',
       },
       body: body ? JSON.stringify(body) : undefined,
     })

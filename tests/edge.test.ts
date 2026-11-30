@@ -9,7 +9,10 @@ test('Edge handler verifies access, enforces admission and forwards only a typed
     TYPESAFE_API_KEY: 'test',
   }
   let serve!: (req: Request) => Promise<Response>
+  const releases: Promise<unknown>[] = []
+  let releaseGate: Promise<void> | undefined
   Object.assign(globalThis, {
+    EdgeRuntime: { waitUntil: (p: Promise<unknown>) => releases.push(p) },
     Deno: {
       env: { get: (k: string) => env[k] },
       serve: (fn: typeof serve) => {
@@ -30,8 +33,15 @@ test('Edge handler verifies access, enforces admission and forwards only a typed
     const reply = (v: unknown, status = 200) =>
       new Response(JSON.stringify(v), { status })
     if (path.endsWith('jev_operator_ok')) return reply(valid)
-    if (path.endsWith('jev_admit')) return reply(budget)
+    if (path.endsWith('jev_admit')) {
+      if (budget === 'releasing') {
+        budget = 'ok'
+        return reply('in_flight')
+      }
+      return reply(budget)
+    }
     if (path.endsWith('jev_finish')) {
+      await releaseGate
       finished++
       return reply(null)
     }
@@ -89,8 +99,20 @@ test('Edge handler verifies access, enforces admission and forwards only a typed
     budget = 'total_budget'
     assert.equal((await request(game)).status, 429)
     assert.equal(calls, 0)
-    budget = 'ok'
+    budget = 'in_flight'
+    assert.equal((await request(game)).status, 429)
+    assert.equal(calls, 0)
+    let release!: () => void
+    releaseGate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    budget = 'releasing'
     const response = await (await request(game)).json()
+    assert.equal(releases.length, 1)
+    assert.equal(finished, 0)
+    release()
+    await Promise.all(releases)
+    assert.equal(finished, 1)
     assert.equal(response.action, 'JUMP')
     assert.equal(response.model, 'jev-test-response')
     assert(response.apiMs >= 0)
@@ -110,6 +132,7 @@ test('Edge handler verifies access, enforces admission and forwards only a typed
     } finally {
       clearTimeout(keepAlive)
     }
+    await Promise.all(releases)
     assert.equal(calls, finished)
     delete env.TYPESAFE_API_KEY
     assert.equal((await request(game)).status, 503)
@@ -117,5 +140,6 @@ test('Edge handler verifies access, enforces admission and forwards only a typed
   } finally {
     globalThis.fetch = original
     Reflect.deleteProperty(globalThis, 'Deno')
+    Reflect.deleteProperty(globalThis, 'EdgeRuntime')
   }
 })

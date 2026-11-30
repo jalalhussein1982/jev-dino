@@ -3,8 +3,9 @@ import { parseProvider, systemOneBody, validQuery } from './contract.ts'
 const headers = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers':
-    'apikey, x-operator-pass, content-type, authorization, x-client-info',
+    'apikey, x-operator-pass, x-region, content-type, authorization, x-client-info',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Max-Age': '600',
   'Cache-Control': 'no-store',
   'Content-Type': 'application/json',
 }
@@ -94,7 +95,14 @@ Deno.serve(async (req) => {
     if (!validQuery(query))
       return fail('snapshot', 'Invalid game snapshot or identifiers', 400)
     const ids = { p_run: query.runId, p_seq: query.seq }
-    const admitted = await rpc('jev_admit', { ...ids, p_digest })
+    const admission = { ...ids, p_digest }
+    let admitted = await rpc('jev_admit', admission)
+    if (admitted === 'in_flight') {
+      // A previous answer can reach the browser while its release is committing.
+      // Rechecking admission still passes through the same atomic server limits.
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      admitted = await rpc('jev_admit', admission)
+    }
     if (admitted === 'locked') return locked()
     if (admitted !== 'ok')
       return fail(admitted, reasons[admitted] || 'Admission failed', 429)
@@ -145,8 +153,15 @@ Deno.serve(async (req) => {
         ? fail('timeout', 'Jev API timed out', 504)
         : fail('upstream', 'TypeSafe response unavailable or malformed', 502)
     } finally {
-      // Returning after release permits the next eligible sample even on a different instance.
-      await rpc('jev_finish', ids)
+      // The upstream call has ended. Its reservation remains locked until release
+      // commits (or its lease expires), but the browser can act immediately.
+      EdgeRuntime.waitUntil(
+        rpc('jev_finish', ids).catch(() => {
+          console.error(
+            'Decision reservation release failed; lease will expire',
+          )
+        }),
+      )
     }
   } catch {
     return fail('service', 'Decision quota service unavailable', 503)
