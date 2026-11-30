@@ -1,8 +1,8 @@
 import { frontGap, HZ, SPEEDS, STEP_MS, takeoffGaps, World } from './physics'
-import type {
-  Answer,
-  DelaySample,
-  Query,
+import {
+  DECISION_INTERVAL_S,
+  type Answer,
+  type Query,
 } from '../supabase/functions/jev-decision/contract'
 
 export type Mode = 'jev' | 'human'
@@ -35,7 +35,9 @@ export class DecisionError extends Error {
     super(message)
   }
 }
-export const SAMPLE_MS = 300
+export const SAMPLE_MS = DECISION_INTERVAL_S * 1000
+// Recent consumed decisions that set the briefing's timeline origin.
+export const DELAY_SAMPLES = 5
 export class Run {
   readonly id = crypto.randomUUID()
   readonly world: World
@@ -44,7 +46,10 @@ export class Run {
   ended = ''
   nextSample = 0
   private manualAt?: number
-  private previousRoundTrip?: DelaySample
+  // Ticks from each snapshot to the tick that consumed its answer, in seconds.
+  // This is the shift a JUMP actually experienced: round trip, capture offset
+  // and tick rounding included.
+  private delays: number[] = []
   private readonly started: number
   constructor(
     seed: number,
@@ -87,7 +92,6 @@ export class Run {
       )
         throw new DecisionError('Invalid decision response')
       row.rttMs = this.clock() - row.sent
-      this.previousRoundTrip = { source: 'decision', seconds: row.rttMs / 1000 }
       Object.assign(row, { apiMs: a.apiMs, model: a.model, action: a.action })
       if (this.ended || this.world.obstacle.id !== row.obstacleId) {
         row.outcome = 'discarded'
@@ -126,6 +130,7 @@ export class Run {
         row.atTick = w.tick
         row.outcome = 'applied'
         row.actedMs = this.clock() - row.sent
+        this.delays.push((w.tick - row.snapshotTick) / HZ)
         if (row.action === 'JUMP') {
           w.jump()
           row.marginMs = (w.obstacle.lastSafe - w.tick) * STEP_MS
@@ -164,8 +169,11 @@ export class Run {
     this.busy = pending
     this.rows.push(pending)
     const state = w.snapshot()
-    if (this.previousRoundTrip && this.previousRoundTrip.seconds <= 10) {
-      state.previousRoundTrip = this.previousRoundTrip
+    const delay = median(this.delays.slice(-DELAY_SAMPLES))
+    // The median rejects a single slow or fast reply; the last sample alone
+    // carries the full jitter of both this and the previous round trip.
+    if (delay !== undefined && delay <= 10) {
+      state.previousRoundTrip = { source: 'decision', seconds: delay }
     }
     void this.request(pending, {
       runId: this.id,
@@ -174,6 +182,12 @@ export class Run {
       state,
     })
   }
+}
+function median(values: number[]) {
+  if (!values.length) return undefined
+  const sorted = [...values].sort((a, b) => a - b),
+    mid = Math.floor(sorted.length / 2)
+  return (sorted[mid] + sorted[Math.floor((sorted.length - 1) / 2)]) / 2
 }
 export function margin(r?: Row) {
   if (r?.earlyMs !== undefined)
@@ -192,15 +206,12 @@ export function summaries(run: Run) {
       const obs = run.world.obstacles.filter(
         (o) => o.level === level && o.outcome !== 'ahead',
       )
-      const n = samples.length,
-        mid = Math.floor(n / 2)
+      const n = samples.length
       return {
         level,
         count: rows.length,
         samples: n,
-        median: n
-          ? (samples[mid] + samples[Math.floor((n - 1) / 2)]) / 2
-          : undefined,
+        median: median(samples),
         p95: n ? samples[Math.ceil(n * 0.95) - 1] : undefined,
         cleared: obs.filter((o) => o.outcome === 'cleared').length,
         attempted: obs.length,

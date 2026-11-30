@@ -15,6 +15,8 @@ export interface Snapshot {
   cactusHeightPx: number
   jumpVelocityPxS: number
   gravityPxS2: number
+  // Seconds from snapshot to the physics tick that consumed earlier answers,
+  // as the median of recent decisions. The wire name predates the median.
   previousRoundTrip?: DelaySample
 }
 export interface Query {
@@ -79,71 +81,88 @@ export function feetHeightAtSeconds(
   return Math.max(0, velocity * t - 0.5 * gravity * t * t)
 }
 
+// Jev answers at most once per interval with one request in flight, so the next
+// takeoff opportunity after this reply is at least this far away.
+export const DECISION_INTERVAL_S = 0.3
+
+const px = (n: number) => Math.round(n * 100) / 100
+const sec = (n: number) => Math.round(n * 1000) / 1000
+
+// Sample the arc where the cactus front reaches the nose and where its back
+// clears the tail, for a takeoff `takeoff` seconds after the timeline origin.
+// sparePx is feet height minus cactus height; negative means the feet hit it.
+function takeoffAt(state: Snapshot, frontGap: number, takeoff: number) {
+  const edge = (gap: number) => {
+    const age = gap / state.speedPxS - takeoff
+    const feet = feetHeightAtSeconds(
+      age,
+      state.jumpVelocityPxS,
+      state.gravityPxS2,
+    )
+    return {
+      afterTakeoffSeconds: sec(age),
+      feetPx: px(feet),
+      sparePx: px(feet - state.cactusHeightPx),
+    }
+  }
+  const front = edge(frontGap)
+  const back = edge(frontGap + state.cactusWidthPx + state.dinoWidthPx)
+  return {
+    takeoffAfterSeconds: sec(takeoff),
+    cactusFrontAtNose: front,
+    cactusBackAtTail: back,
+    lowestSparePx: Math.min(front.sparePx, back.sparePx),
+  }
+}
+
 export function systemOneBody(model: string, state: Snapshot) {
   // Older pages sent unlock latency. It may include a cold start/preflight
-  // and is not representative of a decision round trip.
+  // and is not representative of a decision.
   const { previousRoundTrip: observed, ...physics } = state
-  const previousRoundTrip =
-    observed?.source === 'decision' ? observed : undefined
-  const delay = previousRoundTrip?.seconds ?? 0
+  const measured =
+    observed?.source === 'decision' ? observed.seconds : undefined
+  // Before the first sample, assume one decision interval. A reply can never
+  // take zero time, and assuming it made opening jumps systematically early.
+  const delay = measured ?? DECISION_INTERVAL_S
   const frontGap = state.distancePx - state.speedPxS * delay
-  const entry = frontGap / state.speedPxS
-  const exit =
-    (frontGap + state.cactusWidthPx + state.dinoWidthPx) / state.speedPxS
-  const apex = state.jumpVelocityPxS / state.gravityPxS2
-  const seconds = (n: number) => Math.round(n * 1000) / 1000
-  const events: { time: number; event: string }[] = [
-    { time: entry, event: 'cactus reaches nose' },
-    { time: (entry + exit) / 2, event: 'centers align' },
-    { time: exit, event: 'tail clears cactus' },
-    { time: apex, event: 'jump reaches apex' },
-    { time: 2 * apex, event: 'feet land' },
-  ]
-  if (previousRoundTrip) {
-    events.push({
-      time: Math.max(0.3, delay),
-      event: 'another answer could arrive',
-    })
-  }
-  events.sort((a, b) => a.time - b.time)
+  const next = Math.max(DECISION_INTERVAL_S, delay)
   return {
     model,
     state: {
       snapshot: physics,
-      previousRoundTrip: previousRoundTrip ?? null,
-      frontGapAtOriginPx: Math.round(frontGap * 100) / 100,
-      timelineOrigin: previousRoundTrip
-        ? 'estimated reply arrival'
-        : 'capture time; no latency sample yet',
-      eventsInTimeOrder: events.map((e) => ({
-        afterSeconds: seconds(e.time),
-        event: e.event,
-        // Sample the arc at the projected event, without computing a takeoff
-        // window or testing whether it clears this cactus. Jev makes that call.
-        feetHeightIfJumpNowPx:
-          Math.round(
-            100 *
-              feetHeightAtSeconds(
-                e.time,
-                state.jumpVelocityPxS,
-                state.gravityPxS2,
-              ),
-          ) / 100,
-      })),
+      replyDelay: {
+        seconds: sec(delay),
+        basis:
+          measured === undefined
+            ? 'assumed; no decision sample yet'
+            : 'median of recent decisions',
+      },
+      frontGapAtOriginPx: px(frontGap),
+      timelineOrigin: 'estimated reply arrival',
+      // The two candidate takeoffs, keyed by the choice that leads to each.
+      // Lowest spare height at either cactus edge peaks when the cactus passes
+      // under the jump apex, which is the middle of the safe takeoff window.
+      // Comparing the two picks whichever reply lands nearer that middle.
+      takeoffIfYouChoose: {
+        JUMP: takeoffAt(state, frontGap, 0),
+        WAIT: takeoffAt(state, frontGap, next),
+      },
     },
     questions: {
       action: {
         type: 'choice',
         instructions:
-          'Should the dinosaur jump now or wait? The course moves during each request. ' +
-          'The timeline shows the dinosaur feet on a jump starting at the timeline origin. ' +
-          'Compare feetHeightIfJumpNowPx at BOTH "cactus reaches nose" and "tail clears cactus" with snapshot.cactusHeightPx. ' +
-          'Aim to pass the cactus near the jump apex, with spare height at both edges. ' +
-          'If the feet descend below the cactus top before the tail clears, wait for a closer gap. ' +
-          'If waiting for another answer would leave too little room to rise, jump now.',
+          'Should the dinosaur jump on this reply or wait for the next one? The course keeps moving while you answer. ' +
+          'takeoffIfYouChoose.JUMP is a jump that starts when this reply arrives. ' +
+          'takeoffIfYouChoose.WAIT is the jump the next reply could start, takeoffAfterSeconds later. ' +
+          'For each, sparePx is feet height minus cactus height where the cactus front reaches the nose and where its back clears the tail. ' +
+          'lowestSparePx is the smaller of the two; below zero the feet hit the cactus. ' +
+          'The larger lowestSparePx passes the cactus nearer the jump apex and tolerates the most timing error. ' +
+          'Choose JUMP only when takeoffIfYouChoose.JUMP.lowestSparePx is greater than takeoffIfYouChoose.WAIT.lowestSparePx. ' +
+          'Choose WAIT when it is equal or smaller.',
         criteria: {
-          JUMP: 'Take off on this reply to clear the cactus top from front to back, or make the last available attempt.',
-          WAIT: 'Stay grounded for a closer approach. Jumping from this far away puts the descending feet into the cactus.',
+          JUMP: 'takeoffIfYouChoose.JUMP.lowestSparePx is greater than takeoffIfYouChoose.WAIT.lowestSparePx: this reply is the best remaining takeoff.',
+          WAIT: 'takeoffIfYouChoose.WAIT.lowestSparePx is equal or greater: a later takeoff passes the cactus nearer the apex.',
         },
       },
     },

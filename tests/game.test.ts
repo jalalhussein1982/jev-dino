@@ -219,11 +219,16 @@ test('provider contract sends only the snapshot and one choice; rejects invalid 
     'WAIT',
   ])
   assert.equal(body.state.snapshot.distancePx, state.distancePx)
-  assert.equal(body.state.previousRoundTrip, null)
-  assert.equal(
-    body.state.eventsInTimeOrder.find((e) => e.event === 'cactus reaches nose')
-      ?.afterSeconds,
-    Math.round((1000 * state.distancePx) / state.speedPxS) / 1000,
+  assert.deepEqual(body.state.replyDelay, {
+    seconds: 0.3,
+    basis: 'assumed; no decision sample yet',
+  })
+  assert.deepEqual(Object.keys(body.state.takeoffIfYouChoose), ['JUMP', 'WAIT'])
+  assert(
+    Math.abs(
+      body.state.takeoffIfYouChoose.JUMP.cactusFrontAtNose.afterTakeoffSeconds -
+        (state.distancePx / state.speedPxS - 0.3),
+    ) <= 0.0005,
   )
   assert.equal(
     parseProvider({
@@ -313,36 +318,36 @@ test('decision briefing counts both widths and subtracts measured delay only onc
     previousRoundTrip: { source: 'decision' as const, seconds: 1 },
   }
   const body = systemOneBody('jev-1.14.0', state)
+  assert.deepEqual(body.state.replyDelay, {
+    seconds: 1,
+    basis: 'median of recent decisions',
+  })
+  const ages = (o: typeof body.state.takeoffIfYouChoose.JUMP) => [
+    o.takeoffAfterSeconds,
+    o.cactusFrontAtNose.afterTakeoffSeconds,
+    o.cactusBackAtTail.afterTakeoffSeconds,
+  ]
+  // Nose contact 0.844 s and tail clearance 1.182 s after the estimated reply.
+  assert.deepEqual(ages(body.state.takeoffIfYouChoose.JUMP), [0, 0.844, 1.182])
+  // The next reply comes no sooner than the larger of the interval and delay.
   assert.deepEqual(
-    body.state.eventsInTimeOrder.map(({ afterSeconds, event }) => ({
-      afterSeconds,
-      event,
-    })),
-    [
-      { afterSeconds: 0.518, event: 'jump reaches apex' },
-      { afterSeconds: 0.844, event: 'cactus reaches nose' },
-      { afterSeconds: 1, event: 'another answer could arrive' },
-      { afterSeconds: 1.013, event: 'centers align' },
-      { afterSeconds: 1.035, event: 'feet land' },
-      { afterSeconds: 1.182, event: 'tail clears cactus' },
-    ],
+    ages(body.state.takeoffIfYouChoose.WAIT),
+    [1, -0.156, 0.182],
   )
   const coldStart = systemOneBody('jev-1.14.0', {
     ...state,
     previousRoundTrip: { source: 'unlock', seconds: 1.5 },
   })
-  assert.equal(coldStart.state.previousRoundTrip, null)
+  assert.deepEqual(coldStart.state.replyDelay, {
+    seconds: 0.3,
+    basis: 'assumed; no decision sample yet',
+  })
   assert.equal(
-    coldStart.state.eventsInTimeOrder.find(
-      (e) => e.event === 'cactus reaches nose',
-    )?.afterSeconds,
-    1.844,
+    coldStart.state.takeoffIfYouChoose.JUMP.cactusFrontAtNose
+      .afterTakeoffSeconds,
+    1.544,
   )
-  assert(
-    !coldStart.state.eventsInTimeOrder.some(
-      (e) => e.event === 'another answer could arrive',
-    ),
-  )
+  assert.equal(coldStart.state.takeoffIfYouChoose.WAIT.takeoffAfterSeconds, 0.3)
   const q = { runId: crypto.randomUUID(), seq: 1, obstacleId: 1, state }
   assert(validQuery(q))
   assert(
@@ -360,7 +365,7 @@ test('decision briefing counts both widths and subtracts measured delay only onc
   assert(!validQuery({ ...q, state: { ...state, firstSafe: 146 } }))
 })
 
-test('two recorded early jumps clip the trailing edge, while the next sampling opportunity clears it', () => {
+test('two recorded early jumps clip the trailing edge; the briefing waits and clears it on the next reply', () => {
   const courses = [
     {
       seed: 1665432732,
@@ -392,11 +397,12 @@ test('two recorded early jumps clip the trailing edge, while the next sampling o
             ...w.snapshot(),
             previousRoundTrip: { source: 'decision', seconds: course.delay },
           })
-          const feet = (event: string) =>
-            state.eventsInTimeOrder.find((e) => e.event === event)!
-              .feetHeightIfJumpNowPx
-          assert(feet('cactus reaches nose') > w.obstacle.h)
-          assert.equal(feet('tail clears cactus') > w.obstacle.h, wait > 0)
+          const { JUMP, WAIT } = state.takeoffIfYouChoose
+          assert(JUMP.cactusFrontAtNose.sparePx > 0)
+          assert.equal(JUMP.cactusBackAtTail.sparePx > 0, wait > 0)
+          // The recorded JUMP came one reply early. The comparison waits for
+          // the reply nearer the middle of the window, then takes it.
+          assert.equal(JUMP.lowestSparePx > WAIT.lowestSparePx, wait > 0)
         }
         if (jumps.has(w.tick)) assert(w.jump())
         w.step()
@@ -429,17 +435,116 @@ test('decision scene scales horizontal travel with speed and samples the same ar
     const { state } = systemOneBody('test', s)
     const gap = 210 - w.speed * 0.25
     assert.equal(state.frontGapAtOriginPx, gap)
-    for (const [event, distance] of [
-      ['cactus reaches nose', gap],
-      ['tail clears cactus', gap + s.cactusWidthPx + DINO.w],
+    for (const [choice, takeoff] of [
+      ['JUMP', 0],
+      ['WAIT', 0.3],
     ] as const) {
-      const edge = state.eventsInTimeOrder.find((e) => e.event === event)!
-      assert(Math.abs(edge.afterSeconds - distance / w.speed) <= 0.00051)
-      assert(
-        Math.abs(
-          edge.feetHeightIfJumpNowPx - jumpHeight((HZ * distance) / w.speed),
-        ) <= 0.0051,
+      const option = state.takeoffIfYouChoose[choice]
+      assert.equal(option.takeoffAfterSeconds, takeoff)
+      for (const [edge, distance] of [
+        [option.cactusFrontAtNose, gap],
+        [option.cactusBackAtTail, gap + s.cactusWidthPx + DINO.w],
+      ] as const) {
+        const age = distance / w.speed - takeoff
+        assert(Math.abs(edge.afterTakeoffSeconds - age) <= 0.00051)
+        assert(Math.abs(edge.feetPx - jumpHeight(HZ * age)) <= 0.0051)
+        assert(
+          Math.abs(edge.sparePx - (edge.feetPx - s.cactusHeightPx)) <= 0.011,
+        )
+      }
+      assert.equal(
+        option.lowestSparePx,
+        Math.min(
+          option.cactusFrontAtNose.sparePx,
+          option.cactusBackAtTail.sparePx,
+        ),
       )
     }
+  }
+})
+
+// Drive the real run loop with a Jev that follows the briefing's stated
+// comparison exactly, answering after a chosen latency at 60 frames per second.
+async function idealJev(
+  seed: number,
+  level: number,
+  latencyMs: (seq: number) => number,
+) {
+  let now = 0
+  const queries: Query[] = []
+  let pending: { due: number; resolve: () => void } | undefined
+  const run = new Run(
+    seed,
+    level,
+    'jev',
+    (q) => {
+      queries.push(q)
+      const { JUMP, WAIT } = systemOneBody('test', q.state).state
+        .takeoffIfYouChoose
+      const action = JUMP.lowestSparePx > WAIT.lowestSparePx ? 'JUMP' : 'WAIT'
+      return new Promise<Answer>((yes) => {
+        pending = {
+          due: now + latencyMs(q.seq),
+          resolve: () => yes({ ...q, action, model: 'test-only', apiMs: 0 }),
+        }
+      })
+    },
+    128,
+    () => now,
+  )
+  for (let frame = 1; !run.ended; frame++) {
+    const t = (frame * 1000) / 60
+    if (pending && pending.due <= t) {
+      const p = pending
+      pending = undefined
+      now = p.due
+      p.resolve()
+      await new Promise((r) => setImmediate(r))
+    }
+    now = t
+    run.advance(t)
+  }
+  return { run, queries }
+}
+
+test('following the briefing takes off on the reply nearest the middle of the safe window', async () => {
+  for (let level = 1; level <= 5; level++)
+    for (const seed of [3, 17, 305, 0xca542946, 1665432732, 1195976255]) {
+      const { run } = await idealJev(seed, level, () => 250)
+      const attempted = run.world.obstacles.filter(
+        (o) => o.outcome === 'cleared' || o.outcome === 'collision',
+      )
+      assert(attempted.length > 0)
+      for (const o of attempted) {
+        const middle = (o.firstSafe + o.lastSafe) / 2
+        // Replies are consumed about 36 ticks apart, so the nearest one is
+        // within half of that. Levels 1-4 leave at least 19 ticks either side.
+        assert(o.lastTakeoffTick !== undefined)
+        assert(Math.abs(o.lastTakeoffTick - middle) <= 20)
+        if (o.level <= 4) assert.equal(o.outcome, 'cleared')
+      }
+    }
+})
+
+test('the timeline origin is the median of recent snapshot-to-action delays', async () => {
+  const latencies = [180, 320, 240, 260, 410, 230, 250, 300, 220, 270]
+  const { run, queries } = await idealJev(
+    0xca542946,
+    1,
+    (seq) => latencies[(seq - 1) % latencies.length],
+  )
+  assert(queries.length > 12)
+  assert.equal(queries[0].state.previousRoundTrip, undefined)
+  for (const q of queries.slice(1)) {
+    const recent = run.rows
+      .filter((r) => r.seq < q.seq && r.atTick !== undefined)
+      .slice(-5)
+      .map((r) => (r.atTick! - r.snapshotTick) / HZ)
+      .sort((a, b) => a - b)
+    const mid = recent.length >> 1
+    assert.deepEqual(q.state.previousRoundTrip, {
+      source: 'decision',
+      seconds: (recent[mid] + recent[(recent.length - 1) >> 1]) / 2,
+    })
   }
 })
