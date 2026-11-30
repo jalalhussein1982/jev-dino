@@ -69,23 +69,31 @@ export function validQuery(input: unknown): input is Query {
   )
 }
 
+export function feetHeightAtSeconds(
+  t: number,
+  velocity: number,
+  gravity: number,
+) {
+  return Math.max(0, velocity * t - 0.5 * gravity * t * t)
+}
+
 export function systemOneBody(model: string, state: Snapshot) {
-  // Horizontal crossing times depend only on relative motion and body widths.
-  // The model decides whether its vertical trajectory fits the crossing.
   // Older pages sent unlock latency. It may include a cold start/preflight
   // and is not representative of a decision round trip.
   const { previousRoundTrip: observed, ...physics } = state
   const previousRoundTrip =
     observed?.source === 'decision' ? observed : undefined
   const delay = previousRoundTrip?.seconds ?? 0
-  const entry = state.distancePx / state.speedPxS - delay
-  const overlap = (state.cactusWidthPx + state.dinoWidthPx) / state.speedPxS
+  const frontGap = state.distancePx - state.speedPxS * delay
+  const entry = frontGap / state.speedPxS
+  const exit =
+    (frontGap + state.cactusWidthPx + state.dinoWidthPx) / state.speedPxS
   const apex = state.jumpVelocityPxS / state.gravityPxS2
   const seconds = (n: number) => Math.round(n * 1000) / 1000
-  const events = [
+  const events: { time: number; event: string }[] = [
     { time: entry, event: 'cactus reaches nose' },
-    { time: entry + overlap / 2, event: 'centers align' },
-    { time: entry + overlap, event: 'tail clears cactus' },
+    { time: (entry + exit) / 2, event: 'centers align' },
+    { time: exit, event: 'tail clears cactus' },
     { time: apex, event: 'jump reaches apex' },
     { time: 2 * apex, event: 'feet land' },
   ]
@@ -101,27 +109,39 @@ export function systemOneBody(model: string, state: Snapshot) {
     state: {
       snapshot: physics,
       previousRoundTrip: previousRoundTrip ?? null,
+      frontGapAtOriginPx: Math.round(frontGap * 100) / 100,
       timelineOrigin: previousRoundTrip
         ? 'estimated reply arrival'
         : 'capture time; no latency sample yet',
       eventsInTimeOrder: events.map((e) => ({
         afterSeconds: seconds(e.time),
         event: e.event,
+        // Sample the arc at the projected event, without computing a takeoff
+        // window or testing whether it clears this cactus. Jev makes that call.
+        feetHeightIfJumpNowPx:
+          Math.round(
+            100 *
+              feetHeightAtSeconds(
+                e.time,
+                state.jumpVelocityPxS,
+                state.gravityPxS2,
+              ),
+          ) / 100,
       })),
     },
     questions: {
       action: {
         type: 'choice',
         instructions:
-          'Should the dinosaur jump now or wait? Read eventsInTimeOrder from earliest to latest. ' +
-          'The jump events describe the same fixed arc starting on this reply; the cactus keeps moving. ' +
-          'If feet land BEFORE the tail clears the cactus, it is too early. WAIT for a closer snapshot. ' +
-          'If the cactus passes under the jump around its apex and the tail clears BEFORE the feet land, JUMP. ' +
-          'Feet must stay above cactusHeightPx across the whole crossing. At t seconds since takeoff the height is v*t - g*t*t/2. ' +
-          'Another answer takes time; act on a good opportunity now.',
+          'Should the dinosaur jump now or wait? The course moves during each request. ' +
+          'The timeline shows the dinosaur feet on a jump starting at the timeline origin. ' +
+          'Compare feetHeightIfJumpNowPx at BOTH "cactus reaches nose" and "tail clears cactus" with snapshot.cactusHeightPx. ' +
+          'Aim to pass the cactus near the jump apex, with spare height at both edges. ' +
+          'If the feet descend below the cactus top before the tail clears, wait for a closer gap. ' +
+          'If waiting for another answer would leave too little room to rise, jump now.',
         criteria: {
-          JUMP: 'Take off on this reply. The crossing fits inside this jump, with the dinosaur airborne over the cactus.',
-          WAIT: 'Stay grounded. This jump would be too early, descending into the cactus or landing before its tail clears.',
+          JUMP: 'Take off on this reply to clear the cactus top from front to back, or make the last available attempt.',
+          WAIT: 'Stay grounded for a closer approach. Jumping from this far away puts the descending feet into the cactus.',
         },
       },
     },

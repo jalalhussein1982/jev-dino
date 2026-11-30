@@ -2,12 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   DINO,
+  frontGap,
   HZ,
   World,
   jumpHeight,
   overlaps,
   position,
   STEP_MS,
+  takeoffGaps,
 } from '../src/physics'
 import { DecisionError, Run, csv, margin, summaries } from '../src/run'
 import {
@@ -309,14 +311,20 @@ test('decision briefing counts both widths and subtracts measured delay only onc
     previousRoundTrip: { source: 'decision' as const, seconds: 1 },
   }
   const body = systemOneBody('jev-1.14.0', state)
-  assert.deepEqual(body.state.eventsInTimeOrder, [
-    { afterSeconds: 0.518, event: 'jump reaches apex' },
-    { afterSeconds: 0.844, event: 'cactus reaches nose' },
-    { afterSeconds: 1, event: 'another answer could arrive' },
-    { afterSeconds: 1.013, event: 'centers align' },
-    { afterSeconds: 1.035, event: 'feet land' },
-    { afterSeconds: 1.182, event: 'tail clears cactus' },
-  ])
+  assert.deepEqual(
+    body.state.eventsInTimeOrder.map(({ afterSeconds, event }) => ({
+      afterSeconds,
+      event,
+    })),
+    [
+      { afterSeconds: 0.518, event: 'jump reaches apex' },
+      { afterSeconds: 0.844, event: 'cactus reaches nose' },
+      { afterSeconds: 1, event: 'another answer could arrive' },
+      { afterSeconds: 1.013, event: 'centers align' },
+      { afterSeconds: 1.035, event: 'feet land' },
+      { afterSeconds: 1.182, event: 'tail clears cactus' },
+    ],
+  )
   const coldStart = systemOneBody('jev-1.14.0', {
     ...state,
     previousRoundTrip: { source: 'unlock', seconds: 1.5 },
@@ -348,4 +356,88 @@ test('decision briefing counts both widths and subtracts measured delay only onc
     }),
   )
   assert(!validQuery({ ...q, state: { ...state, firstSafe: 146 } }))
+})
+
+test('two recorded early jumps clip the trailing edge, while the next sampling opportunity clears it', () => {
+  const courses = [
+    {
+      seed: 1665432732,
+      jumps: [179, 629, 1073, 1400],
+      bounds: [1403, 1460],
+      collision: 1508,
+      capture: 1366,
+      delay: 0.2522,
+    },
+    {
+      seed: 1195976255,
+      jumps: [191, 635, 1107, 1491, 1799, 2131],
+      bounds: [2135, 2191],
+      collision: 2238,
+      capture: 2096,
+      delay: 0.2445,
+    },
+  ]
+  for (const course of courses) {
+    for (const wait of [0, 36]) {
+      const w = new World(course.seed, 1)
+      const jumps = new Set([
+        ...course.jumps.slice(0, -1),
+        course.jumps.at(-1)! + wait,
+      ])
+      while (!w.end && w.obstacle.id <= course.jumps.length) {
+        if (w.tick === course.capture + wait) {
+          const { state } = systemOneBody('test', {
+            ...w.snapshot(),
+            previousRoundTrip: { source: 'decision', seconds: course.delay },
+          })
+          const feet = (event: string) =>
+            state.eventsInTimeOrder.find((e) => e.event === event)!
+              .feetHeightIfJumpNowPx
+          assert(feet('cactus reaches nose') > w.obstacle.h)
+          assert.equal(feet('tail clears cactus') > w.obstacle.h, wait > 0)
+        }
+        if (jumps.has(w.tick)) assert(w.jump())
+        w.step()
+      }
+      const o = w.obstacles[course.jumps.length - 1]
+      assert.deepEqual([o.firstSafe, o.lastSafe], course.bounds)
+      const gaps = takeoffGaps(o)
+      assert.equal(gaps.actual, frontGap(o, course.jumps.at(-1)! + wait))
+      if (!wait) {
+        assert.equal(w.tick, course.collision)
+        assert.equal(o.outcome, 'collision')
+        assert(gaps.actual! > gaps.farthest)
+        assert(w.height > 0 && w.height < o.h && position(o, w.tick) < DINO.x)
+      } else {
+        assert.equal(o.outcome, 'cleared')
+        assert(gaps.actual! >= gaps.closest && gaps.actual! <= gaps.farthest)
+      }
+    }
+  }
+})
+
+test('decision scene scales horizontal travel with speed and samples the same arc as Space', () => {
+  for (let level = 1; level <= 5; level++) {
+    const w = new World(7, level)
+    const s = {
+      ...w.snapshot(),
+      distancePx: 210,
+      previousRoundTrip: { source: 'decision' as const, seconds: 0.25 },
+    }
+    const { state } = systemOneBody('test', s)
+    const gap = 210 - w.speed * 0.25
+    assert.equal(state.frontGapAtOriginPx, gap)
+    for (const [event, distance] of [
+      ['cactus reaches nose', gap],
+      ['tail clears cactus', gap + s.cactusWidthPx + DINO.w],
+    ] as const) {
+      const edge = state.eventsInTimeOrder.find((e) => e.event === event)!
+      assert(Math.abs(edge.afterSeconds - distance / w.speed) <= 0.00051)
+      assert(
+        Math.abs(
+          edge.feetHeightIfJumpNowPx - jumpHeight((HZ * distance) / w.speed),
+        ) <= 0.0051,
+      )
+    }
+  }
 })

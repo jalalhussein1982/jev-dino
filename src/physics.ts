@@ -1,4 +1,5 @@
 import type { Snapshot } from '../supabase/functions/jev-decision/contract'
+import { feetHeightAtSeconds } from '../supabase/functions/jev-decision/contract'
 
 export const HZ = 120,
   STEP_MS = 1000 / HZ,
@@ -18,8 +19,7 @@ export function random(seed: number) {
   }
 }
 export function jumpHeight(age: number) {
-  const t = age / HZ
-  return Math.max(0, IMPULSE * t - 0.5 * GRAVITY * t * t)
+  return feetHeightAtSeconds(age / HZ, IMPULSE, GRAVITY)
 }
 export interface Obstacle {
   id: number
@@ -30,10 +30,24 @@ export interface Obstacle {
   startX: number
   firstSafe: number
   lastSafe: number
+  lastTakeoffTick?: number
   outcome: 'ahead' | 'attempted' | 'cleared' | 'collision'
 }
 export function position(o: Obstacle, tick: number) {
   return o.startX - ((tick - o.spawn) * SPEEDS[o.level - 1]) / HZ
+}
+export function frontGap(o: Obstacle, tick: number) {
+  return position(o, tick) - DINO.x - DINO.w
+}
+export function takeoffGaps(o: Obstacle) {
+  return {
+    closest: frontGap(o, o.lastSafe),
+    farthest: frontGap(o, o.firstSafe),
+    actual:
+      o.lastTakeoffTick === undefined
+        ? undefined
+        : frontGap(o, o.lastTakeoffTick),
+  }
 }
 export function overlaps(o: Obstacle, tick: number, height: number) {
   const x = position(o, tick)
@@ -109,6 +123,7 @@ export class World {
   jump() {
     if (!this.grounded || this.end) return false
     this.takeoff = this.tick
+    this.obstacle.lastTakeoffTick = this.tick
     return true
   }
   step() {
@@ -134,10 +149,7 @@ export class World {
       dinoWidthPx: DINO.w,
       dinoHeightPx: DINO.h,
       grounded: true,
-      distancePx:
-        Math.round(
-          (position(this.obstacle, this.tick) - DINO.x - DINO.w) * 100,
-        ) / 100,
+      distancePx: Math.round(frontGap(this.obstacle, this.tick) * 100) / 100,
       cactusWidthPx: this.obstacle.w,
       cactusHeightPx: this.obstacle.h,
       jumpVelocityPxS: IMPULSE,

@@ -1,4 +1,4 @@
-import { HZ, STEP_MS, World } from './physics'
+import { frontGap, HZ, SPEEDS, STEP_MS, takeoffGaps, World } from './physics'
 import type {
   Answer,
   DelaySample,
@@ -239,9 +239,15 @@ export function csv(run: Run) {
     'latest_safe_tick',
     'run_end',
     'detail',
+    'speed_px_s',
+    'action_gap_px',
+    'closest_safe_takeoff_gap_px',
+    'farthest_safe_takeoff_gap_px',
+    'obstacle_last_takeoff_tick',
   ]
   const records: unknown[][] = []
   for (const o of run.world.obstacles) {
+    const gaps = takeoffGaps(o)
     const rows = run.rows.filter((r) => r.obstacleId === o.id)
     for (const r of rows.length ? rows : [undefined]) {
       records.push([
@@ -268,6 +274,11 @@ export function csv(run: Run) {
         o.lastSafe,
         run.ended,
         r?.detail,
+        SPEEDS[o.level - 1],
+        r?.atTick === undefined ? undefined : frontGap(o, r.atTick),
+        gaps.closest,
+        gaps.farthest,
+        o.lastTakeoffTick,
       ])
     }
   }

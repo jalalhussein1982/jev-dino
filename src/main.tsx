@@ -24,7 +24,7 @@ import {
   X,
 } from 'lucide-react'
 import { render, logo } from './art'
-import { LEVELS, SPEEDS, World } from './physics'
+import { LEVELS, SPEEDS, takeoffGaps, World } from './physics'
 import { Run, csv, margin, summaries } from './run'
 import type { Row, Mode } from './run'
 import { liveAdapter, unlock } from './api'
@@ -146,6 +146,8 @@ function Bench({ run }: { run: Run }) {
   const observed = groups.filter((g) => g.attempted > 0)
   const first = observed[0],
     last = observed.at(-1)
+  const obstacle = run.world.obstacle
+  const gaps = takeoffGaps(obstacle)
   return (
     <section className="panel summary">
       <div className="panel-title">
@@ -172,6 +174,16 @@ function Bench({ run }: { run: Run }) {
           <b>{timeouts}</b> timeouts
         </span>
       </div>
+      {obstacle.outcome === 'collision' && (
+        <p className="comparison">
+          Cactus {obstacle.id} at {run.world.speed} px/s.{' '}
+          {gaps.actual === undefined
+            ? 'No jump for this cactus.'
+            : `Takeoff gap was ${gaps.actual.toFixed(1)} px.`}{' '}
+          Safe takeoff gaps were {gaps.closest.toFixed(1)}–
+          {gaps.farthest.toFixed(1)} px, measured from the dinosaur’s nose.
+        </p>
+      )}
       <div className="scroll-table">
         <table>
           <thead>
