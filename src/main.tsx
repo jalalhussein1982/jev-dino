@@ -23,6 +23,7 @@ import {
   UnlockKeyhole,
   X,
 } from 'lucide-react'
+import { MAX_DECISIONS_PER_RUN } from '../supabase/functions/jev-decision/contract'
 import { render, logo } from './art'
 import { LEVELS, SPEEDS, takeoffGaps, World } from './physics'
 import { Run, csv, margin, summaries } from './run'
@@ -36,6 +37,7 @@ import '@fontsource/space-mono/latin-400.css'
 import '@fontsource/space-mono/latin-700.css'
 import './style.css'
 
+const decisionLimits = [4, 16, 48, 64, MAX_DECISIONS_PER_RUN]
 const ms = (n?: number) => (n === undefined ? '—' : Math.round(n) + ' ms')
 const pad = (n: number) => String(n).padStart(2, '0')
 const seedText = (n: number) => n.toString(16).toUpperCase().padStart(8, '0')
@@ -748,7 +750,7 @@ function App() {
                 value={limit}
                 onChange={(e) => setLimit(+e.target.value)}
               >
-                {[4, 16, 48].map((n) => (
+                {decisionLimits.map((n) => (
                   <option key={n}>{n}</option>
                 ))}
               </select>
@@ -785,7 +787,7 @@ function App() {
                 value={limit}
                 onChange={(e) => setLimit(+e.target.value)}
               >
-                {[4, 16, 48].map((n) => (
+                {decisionLimits.map((n) => (
                   <option key={n}>{n}</option>
                 ))}
               </select>

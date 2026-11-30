@@ -1,3 +1,5 @@
+export const MAX_DECISIONS_PER_RUN = 128
+
 export type Action = 'JUMP' | 'WAIT'
 export interface DelaySample {
   source: 'unlock' | 'decision'
@@ -43,7 +45,7 @@ export function validQuery(input: unknown): input is Query {
       q.runId,
     ) &&
     Number.isInteger(q.seq) &&
-    between(q.seq, 1, 48) &&
+    between(q.seq, 1, MAX_DECISIONS_PER_RUN) &&
     Number.isInteger(q.obstacleId) &&
     between(q.obstacleId, 1, 15) &&
     !!s &&

@@ -114,6 +114,8 @@ test('one in flight, moving world, measured WAIT and next-tick JUMP', async () =
   h.advance(1)
   const q = h.requests[0]
   assert(validQuery(q))
+  for (const seq of [49, 64, 65, 128]) assert(validQuery({ ...q, seq }))
+  assert(!validQuery({ ...q, seq: 129 }))
   assert(!validQuery({ ...q, state: { ...q.state, ideal: 'WAIT' } }))
   const distance = q.state.distancePx
   h.run.input()
