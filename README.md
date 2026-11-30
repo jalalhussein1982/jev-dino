@@ -2,6 +2,8 @@
 
 Watch TypeSafe’s Jev choose **JUMP** or **WAIT** in a seeded, fixed-step desert runner. The page opens idle. **Play yourself** starts a free run with Space or a tap on the playfield. Opening the game, unlocking it and manual play make zero TypeSafe calls.
 
+[Play Jev Dino](https://jev-dino-five.vercel.app)
+
 ## Start a live run
 
 1. In the dedicated Supabase project **jev-dino**, set `TYPESAFE_API_KEY` under **Edge Functions → Secrets**. The server defaults to the versioned model `jev-1.14.0`. To change it, set the server-side `JEV_MODEL` to a supported versioned ID.
@@ -18,6 +20,8 @@ Use Node 22.12+ or 24 and npm. Run `npm ci`, copy `.env.example` to `.env.local`
 
 - Physics advances at **120 Hz** in a **768 px** world on every screen. The seed determines cactus dimensions and spacing. Every three clears advance one level, from 210 to 490 px/s. Taller cacti at higher levels narrow the safe takeoff window. A run ends on collision, Stop, page hide, provider failure, its decision limit, 15 clears or 120 seconds.
 - While grounded with a visible target, Jev receives at most one snapshot every **300 ms**, with one request in flight. World motion continues. Both WAIT and JUMP are consumed on a physics tick. A stopped run or passed target discards the action. The last pending request can finish and update the original run's history.
+- Jev sees the time until the cactus first touches the dinosaur horizontally, their centers align, and their trailing edges clear. For front gap `d`, speed `s`, and widths `wD` and `wC`, overlap spans `d/s` through `(d+wD+wC)/s`. The briefing subtracts the previous browser round trip once to estimate those times at reply arrival. The first estimate uses the operator unlock request. Actual response time can differ. The jump peaks at `v/g` and lands at `2v/g`. Jev makes the choice; the safe takeoff bounds are computed separately for scoring.
+- During frame catch-up, the browser advances overdue physics ticks before sampling and can apply an input only at a tick boundary reached after the input became available.
 - **Jev API** is Edge monotonic time from starting the TypeSafe fetch through parsing and validating its answer. **Browser round trip** is browser monotonic time from capture through response validation. On errors it records elapsed time to failure. **Acted in** ends on the consuming tick. Discarded and failed actions have no acted time.
 - **Jump margin** is (latest safe takeoff tick − actual takeoff tick) × 8.33 ms. The first and last ticks of horizontal collision overlap must both fit inside the discrete jump arc above the cactus. Early jumps additionally report distance in time to the first safe tick. WAIT has no takeoff margin. These physics estimates have one-tick precision.
 - The end table groups by **snapshot level**, with attempted decisions, valid latency sample counts, median and nearest-rank P95 API latency (including valid discarded replies), mean safe-window duration and actual cacti cleared / visible cacti attempted. Compare these columns together across levels. The export includes returned model, IDs, timing, physics bounds, disposition, end reason and obstacle outcome. History stays in the tab until reload.

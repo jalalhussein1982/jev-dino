@@ -1,5 +1,9 @@
-import { STEP_MS, World } from './physics'
-import type { Answer, Query } from '../supabase/functions/jev-decision/contract'
+import { HZ, STEP_MS, World } from './physics'
+import type {
+  Answer,
+  DelaySample,
+  Query,
+} from '../supabase/functions/jev-decision/contract'
 
 export type Mode = 'jev' | 'human'
 export type Adapter = (q: Query) => Promise<Answer>
@@ -39,7 +43,8 @@ export class Run {
   busy?: Row
   ended = ''
   nextSample = 0
-  manual = false
+  private manualAt?: number
+  private readonly started: number
   constructor(
     seed: number,
     level: number,
@@ -48,7 +53,9 @@ export class Run {
     readonly limit = 48,
     readonly clock = () => performance.now(),
     readonly notify = () => {},
+    private previousRoundTrip?: DelaySample,
   ) {
+    this.started = clock()
     this.world = new World(seed, level)
   }
   stop(reason: string) {
@@ -58,12 +65,12 @@ export class Run {
       this.busy.atEnd = reason
       if (this.busy.outcome === 'received') this.busy.outcome = 'discarded'
     }
-    this.manual = false
+    this.manualAt = undefined
     this.notify()
   }
   input() {
     if (this.mode === 'human' && !this.ended && this.world.grounded)
-      this.manual = true
+      this.manualAt ??= this.clock()
   }
   private async request(row: Row, q: Query) {
     try {
@@ -80,6 +87,7 @@ export class Run {
       )
         throw new DecisionError('Invalid decision response')
       row.rttMs = this.clock() - row.sent
+      this.previousRoundTrip = { source: 'decision', seconds: row.rttMs / 1000 }
       Object.assign(row, { apiMs: a.apiMs, model: a.model, action: a.action })
       if (this.ended || this.world.obstacle.id !== row.obstacleId) {
         row.outcome = 'discarded'
@@ -98,11 +106,19 @@ export class Run {
     }
     this.notify()
   }
-  step() {
-    if (this.ended) return
+  advance(frameTime: number) {
+    const target = Math.floor(((frameTime - this.started) * HZ) / 1000)
+    if (this.ended || target <= this.world.tick) return
+    while (!this.ended && this.world.tick < target) {
+      const boundary = this.started + (this.world.tick * 1000) / HZ
+      this.stepAt(boundary)
+    }
+    if (!this.ended) this.sample()
+  }
+  private stepAt(boundary: number) {
     const w = this.world,
       row = this.busy
-    if (row?.outcome === 'received') {
+    if (row?.outcome === 'received' && boundary >= row.sent + row.rttMs!) {
       this.busy = undefined
       if (w.obstacle.id !== row.obstacleId || !w.grounded)
         row.outcome = 'discarded'
@@ -118,15 +134,15 @@ export class Run {
         }
       }
     }
-    if (this.manual) {
+    if (this.manualAt !== undefined && boundary >= this.manualAt) {
       w.jump()
-      this.manual = false
+      this.manualAt = undefined
     }
     w.step()
-    if (w.end) {
-      this.stop(w.end)
-      return
-    }
+    if (w.end) this.stop(w.end)
+  }
+  private sample() {
+    const w = this.world
     if (this.mode !== 'jev' || this.busy || !w.grounded || !w.visible) return
     if (this.rows.length >= this.limit) {
       this.stop('Decision limit')
@@ -147,11 +163,15 @@ export class Run {
     this.nextSample = now + SAMPLE_MS
     this.busy = pending
     this.rows.push(pending)
+    const state = w.snapshot()
+    if (this.previousRoundTrip && this.previousRoundTrip.seconds <= 10) {
+      state.previousRoundTrip = this.previousRoundTrip
+    }
     void this.request(pending, {
       runId: this.id,
       seq,
       obstacleId,
-      state: w.snapshot(),
+      state,
     })
   }
 }

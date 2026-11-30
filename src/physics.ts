@@ -41,10 +41,12 @@ export function overlaps(o: Obstacle, tick: number, height: number) {
 }
 // Intersect the range of jump ages above the cactus with the ticks of horizontal overlap.
 function windowFor(o: Obstacle) {
-  const dx = SPEEDS[o.level - 1] / HZ
+  // Multiply integer distances by Hz before division. Edge contact alone is safe.
+  const speed = SPEEDS[o.level - 1]
   const firstOverlap =
-    o.spawn + Math.floor((o.startX - DINO.x - DINO.w) / dx) + 1
-  const lastOverlap = o.spawn + Math.ceil((o.startX + o.w - DINO.x) / dx) - 1
+    o.spawn + Math.floor(((o.startX - DINO.x - DINO.w) * HZ) / speed) + 1
+  const lastOverlap =
+    o.spawn + Math.ceil(((o.startX + o.w - DINO.x) * HZ) / speed) - 1
   let firstHigh = 1,
     lastHigh = Math.floor((2 * IMPULSE * HZ) / GRAVITY)
   while (jumpHeight(firstHigh) < o.h) firstHigh++

@@ -1,4 +1,8 @@
 export type Action = 'JUMP' | 'WAIT'
+export interface DelaySample {
+  source: 'unlock' | 'decision'
+  seconds: number
+}
 export interface Snapshot {
   speedPxS: number
   dinoWidthPx: number
@@ -9,6 +13,7 @@ export interface Snapshot {
   cactusHeightPx: number
   jumpVelocityPxS: number
   gravityPxS2: number
+  previousRoundTrip?: DelaySample
 }
 export interface Query {
   runId: string
@@ -43,7 +48,13 @@ export function validQuery(input: unknown): input is Query {
     between(q.obstacleId, 1, 15) &&
     !!s &&
     typeof s === 'object' &&
-    Object.keys(s).length === 9 &&
+    Object.keys(s).length === (s.previousRoundTrip === undefined ? 9 : 10) &&
+    (s.previousRoundTrip === undefined ||
+      (s.previousRoundTrip !== null &&
+        typeof s.previousRoundTrip === 'object' &&
+        Object.keys(s.previousRoundTrip).length === 2 &&
+        ['unlock', 'decision'].includes(s.previousRoundTrip.source) &&
+        between(s.previousRoundTrip.seconds, 0, 10))) &&
     s.grounded === true &&
     [210, 280, 350, 420, 490].includes(s.speedPxS) &&
     s.dinoWidthPx === 45 &&
@@ -59,17 +70,45 @@ export function validQuery(input: unknown): input is Query {
 }
 
 export function systemOneBody(model: string, state: Snapshot) {
+  // Horizontal crossing times depend only on relative motion and body widths.
+  // The model decides whether its vertical trajectory fits the crossing.
+  const { previousRoundTrip, ...physics } = state
+  const delay = previousRoundTrip?.seconds ?? 0
+  const entry = state.distancePx / state.speedPxS - delay
+  const overlap = (state.cactusWidthPx + state.dinoWidthPx) / state.speedPxS
+  const apex = state.jumpVelocityPxS / state.gravityPxS2
+  const seconds = (n: number) => Math.round(n * 1000) / 1000
   return {
     model,
-    state,
+    state: {
+      ...physics,
+      previousRoundTrip: previousRoundTrip ?? null,
+      crossingClock: previousRoundTrip
+        ? 'from estimated reply arrival'
+        : 'from snapshot; reply delay unknown',
+      cactusCrossingSeconds: {
+        frontContact: seconds(entry),
+        centersAligned: seconds(entry + overlap / 2),
+        rearClears: seconds(entry + overlap),
+      },
+      jumpSecondsFromTakeoff: {
+        apex: seconds(apex),
+        landing: seconds(2 * apex),
+      },
+    },
     questions: {
       action: {
         type: 'choice',
         instructions:
-          'Should the dinosaur jump now or wait? Clear the next cactus. Distances are pixels, time is seconds. Distance is from the dinosaur’s front to the cactus leading edge. The course keeps moving during this request. A jump starts on receipt and cannot be repeated until landing.',
+          'Should the dinosaur jump now or wait? A JUMP takes off when your reply arrives. The course keeps moving. ' +
+          'Compare cactusCrossingSeconds with jumpSecondsFromTakeoff: aim to be near the apex when centers align. ' +
+          'The feet must stay at or above cactusHeightPx throughout horizontal overlap, from frontContact through rearClears. ' +
+          'Foot height at t seconds after takeoff is jumpVelocityPxS*t - gravityPxS2*t*t/2, zero after landing. ' +
+          'Crossing times already subtract the previous network measurement once when available; it is an estimate. ' +
+          'A WAIT allows a fresh decision after the current request finishes, at least 0.300 seconds between requests.',
         criteria: {
-          JUMP: 'Take off now to clear the oncoming cactus.',
-          WAIT: 'Stay grounded and evaluate a fresh snapshot on a later sample.',
+          JUMP: 'The cactus is close enough that this jump can stay high across both edges. Take off on receipt.',
+          WAIT: 'The cactus is still distant. A jump now would descend into it or land before its rear clears.',
         },
       },
     },

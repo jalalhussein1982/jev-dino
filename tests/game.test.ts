@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   DINO,
+  HZ,
   World,
   jumpHeight,
   overlaps,
@@ -69,7 +70,8 @@ test('earliest and latest ticks match independent collision sweeps', () => {
     }
 })
 function harness(level = 1, mode: 'jev' | 'human' = 'jev', limit = 48) {
-  let now = 0
+  let now = 0,
+    ticks = 0
   const requests: Query[] = []
   let resolve!: (a: Answer) => void, reject!: (e: Error) => void
   const run = new Run(
@@ -91,8 +93,8 @@ function harness(level = 1, mode: 'jev' | 'human' = 'jev', limit = 48) {
     requests,
     advance: (n: number) => {
       for (let i = 0; i < n; i++) {
-        now += STEP_MS
-        run.step()
+        now = (++ticks * 1000) / HZ
+        run.advance(now)
       }
     },
     answer: async (action: 'JUMP' | 'WAIT') => {
@@ -212,7 +214,12 @@ test('provider contract sends only the snapshot and one choice; rejects invalid 
     'JUMP',
     'WAIT',
   ])
-  assert.equal(body.state, state)
+  assert.equal(body.state.distancePx, state.distancePx)
+  assert.equal(body.state.previousRoundTrip, null)
+  assert.equal(
+    body.state.cactusCrossingSeconds.frontContact,
+    Math.round((1000 * state.distancePx) / state.speedPxS) / 1000,
+  )
   assert.equal(
     parseProvider({
       model: 'm',
@@ -227,4 +234,103 @@ test('provider contract sends only the snapshot and one choice; rejects invalid 
     }),
     { model: 'm', action: 'WAIT' },
   )
+})
+
+test('recorded level-one jump falls into the trailing edge; the takeoff bounds clear it', () => {
+  for (const [takeoff, expected] of [
+    [136, 'collision'],
+    [145, 'collision'],
+    [146, 'cleared'],
+    [214, 'cleared'],
+    [215, 'collision'],
+  ] as const) {
+    const w = new World(0xca542946, 1)
+    assert.deepEqual([w.obstacle.firstSafe, w.obstacle.lastSafe], [146, 214])
+    while (w.tick < takeoff) w.step()
+    w.jump()
+    while (!w.end && w.obstacle.id === 1) w.step()
+    assert.equal(w.obstacles[0].outcome, expected)
+    if (takeoff === 136) {
+      assert.equal(w.tick, 253)
+      assert(w.height < w.obstacle.h)
+      assert(position(w.obstacle, w.tick) + w.obstacle.w > DINO.x)
+    }
+  }
+})
+
+test('a cactus touching the back edge at exactly an integer tick is clear at 490 px/s', () => {
+  const w = new World(305, 5)
+  const o = w.obstacle
+  assert.equal(position(o, 120) + o.w, DINO.x)
+  assert.equal(o.firstSafe, 34)
+  while (w.tick < 34) w.step()
+  w.jump()
+  while (!w.end && w.obstacle.id === 1) w.step()
+  assert.equal(o.outcome, 'cleared')
+})
+
+test('a stalled frame uses a fresh snapshot and cannot backdate a returned jump', async () => {
+  let now = 0
+  let resolve!: (a: Answer) => void
+  const queries: Query[] = []
+  const run = new Run(
+    0xca542946,
+    1,
+    'jev',
+    (q) => {
+      queries.push(q)
+      return new Promise((yes) => {
+        resolve = yes
+      })
+    },
+    48,
+    () => now,
+  )
+  run.advance((now = 300))
+  assert.equal(run.rows[0].snapshotTick, 36)
+  assert.equal(queries[0].state.distancePx, 326)
+  now = 1215 // reply arrives between simulated ticks 145 and 146, before catch-up
+  resolve({ ...queries[0], action: 'JUMP', model: 'test-only', apiMs: 71 })
+  await Promise.resolve()
+  run.advance((now = 1250))
+  assert.equal(run.rows[0].atTick, 146)
+  assert.equal(run.rows[0].earlyMs, undefined)
+  assert.equal(run.rows[0].actedMs, 950)
+  run.advance((now = 2300))
+  assert.equal(run.world.obstacles[0].outcome, 'cleared')
+})
+
+test('decision briefing counts both widths and subtracts measured delay only once', () => {
+  const w = new World(0xca542946, 1)
+  w.step()
+  const state = {
+    ...w.snapshot(),
+    previousRoundTrip: { source: 'decision' as const, seconds: 1 },
+  }
+  const body = systemOneBody('jev-1.14.0', state)
+  assert.deepEqual(body.state.cactusCrossingSeconds, {
+    frontContact: 0.844,
+    centersAligned: 1.013,
+    rearClears: 1.182,
+  })
+  assert.deepEqual(body.state.jumpSecondsFromTakeoff, {
+    apex: 0.518,
+    landing: 1.035,
+  })
+  assert.equal(body.state.crossingClock, 'from estimated reply arrival')
+  const q = { runId: crypto.randomUUID(), seq: 1, obstacleId: 1, state }
+  assert(validQuery(q))
+  assert(
+    !validQuery({
+      ...q,
+      state: { ...state, previousRoundTrip: { source: 'guess', seconds: 0.4 } },
+    }),
+  )
+  assert(
+    !validQuery({
+      ...q,
+      state: { ...state, previousRoundTrip: { source: 'unlock', seconds: -1 } },
+    }),
+  )
+  assert(!validQuery({ ...q, state: { ...state, firstSafe: 146 } }))
 })

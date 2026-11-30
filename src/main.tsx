@@ -24,7 +24,7 @@ import {
   X,
 } from 'lucide-react'
 import { render, logo } from './art'
-import { LEVELS, SPEEDS, STEP_MS, World } from './physics'
+import { LEVELS, SPEEDS, World } from './physics'
 import { Run, csv, margin, summaries } from './run'
 import type { Row, Mode } from './run'
 import { liveAdapter, unlock } from './api'
@@ -368,6 +368,7 @@ function App() {
     afterUnlock = useRef(false),
     modalEpoch = useRef(0)
   const notify = useCallback(() => refresh((n) => n + 1), [])
+  const unlockRoundTrip = useRef<number | undefined>(undefined)
   const live = !!run && !run.ended,
     w = run?.world,
     last = run?.rows.at(-1)
@@ -408,6 +409,9 @@ function App() {
       limit,
       undefined,
       notify,
+      unlockRoundTrip.current === undefined
+        ? undefined
+        : { source: 'unlock', seconds: unlockRoundTrip.current },
     )
     active.current = next
     setSeed(nextSeed)
@@ -422,8 +426,10 @@ function App() {
     setLoading(true)
     try {
       const token = draft.trim()
+      const sent = performance.now()
       await unlock(token)
       if (epoch !== modalEpoch.current) return
+      unlockRoundTrip.current = (performance.now() - sent) / 1000
       const play = afterUnlock.current
       setPass(token)
       close()
@@ -469,23 +475,16 @@ function App() {
   useEffect(() => {
     const idle = new World(seed, level)
     let frame = 0,
-      prev = performance.now(),
-      lag = 0,
       paint = 0
     const draw = (time: number) => {
-      lag += Math.max(0, time - prev)
-      prev = time
       if (run && !run.ended) {
         if (document.hidden) run.stop('Page hidden')
-        while (lag >= STEP_MS && !run.ended) {
-          run.step()
-          lag -= STEP_MS
-        }
+        run.advance(time)
         if (time - paint > 50) {
           notify()
           paint = time
         }
-      } else lag = 0
+      }
       if (canvas.current)
         render(canvas.current, run?.world ?? idle, !!run && !run.ended)
       frame = requestAnimationFrame(draw)
@@ -495,14 +494,12 @@ function App() {
   }, [run, seed, level, notify])
   const navigate = (target: 'console' | 'history') => {
     setView(target)
-    document
-      .getElementById(target)
-      ?.scrollIntoView({
-        behavior: matchMedia('(prefers-reduced-motion: reduce)').matches
-          ? 'instant'
-          : 'smooth',
-        block: 'start',
-      })
+    document.getElementById(target)?.scrollIntoView({
+      behavior: matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'instant'
+        : 'smooth',
+      block: 'start',
+    })
   }
   return (
     <>
