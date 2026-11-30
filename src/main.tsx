@@ -368,7 +368,6 @@ function App() {
     afterUnlock = useRef(false),
     modalEpoch = useRef(0)
   const notify = useCallback(() => refresh((n) => n + 1), [])
-  const unlockRoundTrip = useRef<number | undefined>(undefined)
   const live = !!run && !run.ended,
     w = run?.world,
     last = run?.rows.at(-1)
@@ -409,9 +408,6 @@ function App() {
       limit,
       undefined,
       notify,
-      unlockRoundTrip.current === undefined
-        ? undefined
-        : { source: 'unlock', seconds: unlockRoundTrip.current },
     )
     active.current = next
     setSeed(nextSeed)
@@ -426,10 +422,8 @@ function App() {
     setLoading(true)
     try {
       const token = draft.trim()
-      const sent = performance.now()
       await unlock(token)
       if (epoch !== modalEpoch.current) return
-      unlockRoundTrip.current = (performance.now() - sent) / 1000
       const play = afterUnlock.current
       setPass(token)
       close()

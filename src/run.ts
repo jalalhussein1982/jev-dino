@@ -44,6 +44,7 @@ export class Run {
   ended = ''
   nextSample = 0
   private manualAt?: number
+  private previousRoundTrip?: DelaySample
   private readonly started: number
   constructor(
     seed: number,
@@ -53,7 +54,6 @@ export class Run {
     readonly limit = 48,
     readonly clock = () => performance.now(),
     readonly notify = () => {},
-    private previousRoundTrip?: DelaySample,
   ) {
     this.started = clock()
     this.world = new World(seed, level)

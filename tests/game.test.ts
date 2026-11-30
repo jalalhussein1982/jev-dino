@@ -214,7 +214,7 @@ test('provider contract sends only the snapshot and one choice; rejects invalid 
     'JUMP',
     'WAIT',
   ])
-  assert.equal(body.state.distancePx, state.distancePx)
+  assert.equal(body.state.snapshot.distancePx, state.distancePx)
   assert.equal(body.state.previousRoundTrip, null)
   assert.equal(
     body.state.cactusCrossingSeconds.frontContact,
@@ -318,6 +318,15 @@ test('decision briefing counts both widths and subtracts measured delay only onc
     landing: 1.035,
   })
   assert.equal(body.state.crossingClock, 'from estimated reply arrival')
+  assert.equal(body.state.estimatedGapInDinoLengths, 3.9)
+  assert.equal(body.state.secondsUntilAnotherAnswerAfterThisOne, 1)
+  const coldStart = systemOneBody('jev-1.14.0', {
+    ...state,
+    previousRoundTrip: { source: 'unlock', seconds: 1.5 },
+  })
+  assert.equal(coldStart.state.previousRoundTrip, null)
+  assert.equal(coldStart.state.cactusCrossingSeconds.frontContact, 1.844)
+  assert.equal(coldStart.state.secondsUntilAnotherAnswerAfterThisOne, null)
   const q = { runId: crypto.randomUUID(), seq: 1, obstacleId: 1, state }
   assert(validQuery(q))
   assert(

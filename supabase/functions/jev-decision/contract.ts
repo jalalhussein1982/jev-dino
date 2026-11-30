@@ -72,7 +72,11 @@ export function validQuery(input: unknown): input is Query {
 export function systemOneBody(model: string, state: Snapshot) {
   // Horizontal crossing times depend only on relative motion and body widths.
   // The model decides whether its vertical trajectory fits the crossing.
-  const { previousRoundTrip, ...physics } = state
+  // Older pages sent unlock latency. It may include a cold start/preflight
+  // and is not representative of a decision round trip.
+  const { previousRoundTrip: observed, ...physics } = state
+  const previousRoundTrip =
+    observed?.source === 'decision' ? observed : undefined
   const delay = previousRoundTrip?.seconds ?? 0
   const entry = state.distancePx / state.speedPxS - delay
   const overlap = (state.cactusWidthPx + state.dinoWidthPx) / state.speedPxS
@@ -81,11 +85,16 @@ export function systemOneBody(model: string, state: Snapshot) {
   return {
     model,
     state: {
-      ...physics,
+      snapshot: physics,
       previousRoundTrip: previousRoundTrip ?? null,
       crossingClock: previousRoundTrip
         ? 'from estimated reply arrival'
         : 'from snapshot; reply delay unknown',
+      estimatedGapInDinoLengths:
+        Math.round(((entry * state.speedPxS) / state.dinoWidthPx) * 10) / 10,
+      secondsUntilAnotherAnswerAfterThisOne: previousRoundTrip
+        ? seconds(Math.max(0.3, delay))
+        : null,
       cactusCrossingSeconds: {
         frontContact: seconds(entry),
         centersAligned: seconds(entry + overlap / 2),
@@ -100,15 +109,15 @@ export function systemOneBody(model: string, state: Snapshot) {
       action: {
         type: 'choice',
         instructions:
-          'Should the dinosaur jump now or wait? A JUMP takes off when your reply arrives. The course keeps moving. ' +
-          'Compare cactusCrossingSeconds with jumpSecondsFromTakeoff: aim to be near the apex when centers align. ' +
-          'The feet must stay at or above cactusHeightPx throughout horizontal overlap, from frontContact through rearClears. ' +
-          'Foot height at t seconds after takeoff is jumpVelocityPxS*t - gravityPxS2*t*t/2, zero after landing. ' +
-          'Crossing times already subtract the previous network measurement once when available; it is an estimate. ' +
-          'A WAIT allows a fresh decision after the current request finishes, at least 0.300 seconds between requests.',
+          'Should the dinosaur jump now or wait? Pick one action to survive this cactus. ' +
+          'Use the estimated situation WHEN THIS ANSWER ARRIVES: estimatedGapInDinoLengths and cactusCrossingSeconds. ' +
+          'The snapshot was captured earlier. The world is moving. A WAIT spends another decision cycle. ' +
+          'When another answer is forecast after frontContact, prefer JUMP if this jump can span the cactus. ' +
+          'Otherwise aim to pass the cactus near the apex. Allow room for the tail to clear. ' +
+          'Feet rise from ground as v*t - g*t*t/2 using seconds since takeoff.',
         criteria: {
-          JUMP: 'The cactus is close enough that this jump can stay high across both edges. Take off on receipt.',
-          WAIT: 'The cactus is still distant. A jump now would descend into it or land before its rear clears.',
+          JUMP: 'The cactus is approaching within one jump. Jump now if waiting another answer risks hitting it. If already very close, attempt the jump.',
+          WAIT: 'There is time for another answer before contact AND jumping now would land too soon to clear the cactus.',
         },
       },
     },
