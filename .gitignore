@@ -1,0 +1,9 @@
+node_modules
+dist
+.env*
+!.env.example
+.vercel
+supabase/.temp
+supabase/.branches
+test-results
+playwright-report
