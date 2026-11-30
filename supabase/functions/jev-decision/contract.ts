@@ -121,24 +121,22 @@ export function systemOneBody(model: string, state: Snapshot) {
   const { previousRoundTrip: observed, ...physics } = state
   const measured =
     observed?.source === 'decision' ? observed.seconds : undefined
-  // Before the first sample, assume one decision interval. A reply can never
-  // take zero time, and assuming it made opening jumps systematically early.
-  const delay = measured ?? DECISION_INTERVAL_S
+  // Without a sample, start the timeline at capture. Overstating the delay
+  // makes the first reply jump early, which cannot be undone; understating it
+  // can only make Jev wait, and that reply measures the delay.
+  const delay = measured ?? 0
   const frontGap = state.distancePx - state.speedPxS * delay
   const next = Math.max(DECISION_INTERVAL_S, delay)
   return {
     model,
     state: {
       snapshot: physics,
-      replyDelay: {
-        seconds: sec(delay),
-        basis:
-          measured === undefined
-            ? 'assumed; no decision sample yet'
-            : 'median of recent decisions',
-      },
+      replyDelaySeconds: measured === undefined ? null : sec(measured),
       frontGapAtOriginPx: px(frontGap),
-      timelineOrigin: 'estimated reply arrival',
+      timelineOrigin:
+        measured === undefined
+          ? 'capture time; no delay sample yet'
+          : 'estimated reply arrival (median of recent decisions)',
       // The two candidate takeoffs, keyed by the choice that leads to each.
       // Lowest spare height at either cactus edge peaks when the cactus passes
       // under the jump apex, which is the middle of the safe takeoff window.

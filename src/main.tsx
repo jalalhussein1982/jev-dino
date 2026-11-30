@@ -380,7 +380,10 @@ function App() {
   const canvas = useRef<HTMLCanvasElement>(null),
     active = useRef<Run | null>(null),
     afterUnlock = useRef(false),
-    modalEpoch = useRef(0)
+    modalEpoch = useRef(0),
+    // The last Jev run's snapshot-to-action delays, so the next run's first
+    // reply is timed from a measurement rather than from capture.
+    measuredDelays = useRef<readonly number[]>([])
   const notify = useCallback(() => refresh((n) => n + 1), [])
   const live = !!run && !run.ended,
     w = run?.world,
@@ -411,6 +414,8 @@ function App() {
       return
     }
     const previous = active.current
+    if (previous?.mode === 'jev' && previous.recentDelays.length)
+      measuredDelays.current = previous.recentDelays
     const nextSeed =
       same && previous ? previous.world.seed : previous ? freshSeed() : seed
     const nextLevel = same && previous ? previous.world.startLevel : level
@@ -422,6 +427,7 @@ function App() {
       limit,
       undefined,
       notify,
+      mode === 'jev' ? measuredDelays.current : [],
     )
     active.current = next
     setSeed(nextSeed)

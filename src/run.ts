@@ -59,9 +59,16 @@ export class Run {
     readonly limit = 48,
     readonly clock = () => performance.now(),
     readonly notify = () => {},
+    // Delays measured by an earlier run in this tab. An Overdrive start opens
+    // its first window before this run can measure its own.
+    carried: readonly number[] = [],
   ) {
     this.started = clock()
     this.world = new World(seed, level)
+    this.delays = carried.slice(-DELAY_SAMPLES)
+  }
+  get recentDelays() {
+    return this.delays.slice(-DELAY_SAMPLES)
   }
   stop(reason: string) {
     if (this.ended) return
@@ -169,9 +176,11 @@ export class Run {
     this.busy = pending
     this.rows.push(pending)
     const state = w.snapshot()
-    const delay = median(this.delays.slice(-DELAY_SAMPLES))
-    // The median rejects a single slow or fast reply; the last sample alone
-    // carries the full jitter of both this and the previous round trip.
+    // Slow outliers (a cold connection, a provider stall) are common and fast
+    // ones are not, and overstating the delay makes Jev jump early. The lower
+    // median ignores up to half the samples on the slow side, including the
+    // slower of the first two, where a plain median would average them.
+    const delay = lowerMedian(this.delays.slice(-DELAY_SAMPLES))
     if (delay !== undefined && delay <= 10) {
       state.previousRoundTrip = { source: 'decision', seconds: delay }
     }
@@ -182,6 +191,10 @@ export class Run {
       state,
     })
   }
+}
+function lowerMedian(values: number[]) {
+  if (!values.length) return undefined
+  return [...values].sort((a, b) => a - b)[(values.length - 1) >> 1]
 }
 function median(values: number[]) {
   if (!values.length) return undefined

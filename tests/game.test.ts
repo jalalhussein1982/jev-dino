@@ -219,16 +219,12 @@ test('provider contract sends only the snapshot and one choice; rejects invalid 
     'WAIT',
   ])
   assert.equal(body.state.snapshot.distancePx, state.distancePx)
-  assert.deepEqual(body.state.replyDelay, {
-    seconds: 0.3,
-    basis: 'assumed; no decision sample yet',
-  })
+  assert.equal(body.state.replyDelaySeconds, null)
+  assert.equal(body.state.timelineOrigin, 'capture time; no delay sample yet')
   assert.deepEqual(Object.keys(body.state.takeoffIfYouChoose), ['JUMP', 'WAIT'])
-  assert(
-    Math.abs(
-      body.state.takeoffIfYouChoose.JUMP.cactusFrontAtNose.afterTakeoffSeconds -
-        (state.distancePx / state.speedPxS - 0.3),
-    ) <= 0.0005,
+  assert.equal(
+    body.state.takeoffIfYouChoose.JUMP.cactusFrontAtNose.afterTakeoffSeconds,
+    Math.round((1000 * state.distancePx) / state.speedPxS) / 1000,
   )
   assert.equal(
     parseProvider({
@@ -318,10 +314,7 @@ test('decision briefing counts both widths and subtracts measured delay only onc
     previousRoundTrip: { source: 'decision' as const, seconds: 1 },
   }
   const body = systemOneBody('jev-1.14.0', state)
-  assert.deepEqual(body.state.replyDelay, {
-    seconds: 1,
-    basis: 'median of recent decisions',
-  })
+  assert.equal(body.state.replyDelaySeconds, 1)
   const ages = (o: typeof body.state.takeoffIfYouChoose.JUMP) => [
     o.takeoffAfterSeconds,
     o.cactusFrontAtNose.afterTakeoffSeconds,
@@ -338,14 +331,11 @@ test('decision briefing counts both widths and subtracts measured delay only onc
     ...state,
     previousRoundTrip: { source: 'unlock', seconds: 1.5 },
   })
-  assert.deepEqual(coldStart.state.replyDelay, {
-    seconds: 0.3,
-    basis: 'assumed; no decision sample yet',
-  })
+  assert.equal(coldStart.state.replyDelaySeconds, null)
   assert.equal(
     coldStart.state.takeoffIfYouChoose.JUMP.cactusFrontAtNose
       .afterTakeoffSeconds,
-    1.544,
+    1.844,
   )
   assert.equal(coldStart.state.takeoffIfYouChoose.WAIT.takeoffAfterSeconds, 0.3)
   const q = { runId: crypto.randomUUID(), seq: 1, obstacleId: 1, state }
@@ -469,6 +459,7 @@ async function idealJev(
   seed: number,
   level: number,
   latencyMs: (seq: number) => number,
+  carried: readonly number[] = [],
 ) {
   let now = 0
   const queries: Query[] = []
@@ -491,6 +482,8 @@ async function idealJev(
     },
     128,
     () => now,
+    () => {},
+    carried,
   )
   for (let frame = 1; !run.ended; frame++) {
     const t = (frame * 1000) / 60
@@ -510,7 +503,16 @@ async function idealJev(
 test('following the briefing takes off on the reply nearest the middle of the safe window', async () => {
   for (let level = 1; level <= 5; level++)
     for (const seed of [3, 17, 305, 0xca542946, 1665432732, 1195976255]) {
-      const { run } = await idealJev(seed, level, () => 250)
+      // Run again on the same course, as the console does, so the first reply
+      // starts from the delays the previous run measured.
+      const first = await idealJev(seed, level, () => 250)
+      const { run, queries } = await idealJev(
+        seed,
+        level,
+        () => 250,
+        first.run.recentDelays,
+      )
+      assert.equal(queries[0].state.previousRoundTrip?.source, 'decision')
       const attempted = run.world.obstacles.filter(
         (o) => o.outcome === 'cleared' || o.outcome === 'collision',
       )
@@ -526,7 +528,7 @@ test('following the briefing takes off on the reply nearest the middle of the sa
     }
 })
 
-test('the timeline origin is the median of recent snapshot-to-action delays', async () => {
+test('the timeline origin is the lower median of recent snapshot-to-action delays', async () => {
   const latencies = [180, 320, 240, 260, 410, 230, 250, 300, 220, 270]
   const { run, queries } = await idealJev(
     0xca542946,
@@ -541,10 +543,24 @@ test('the timeline origin is the median of recent snapshot-to-action delays', as
       .slice(-5)
       .map((r) => (r.atTick! - r.snapshotTick) / HZ)
       .sort((a, b) => a - b)
-    const mid = recent.length >> 1
     assert.deepEqual(q.state.previousRoundTrip, {
       source: 'decision',
-      seconds: (recent[mid] + recent[(recent.length - 1) >> 1]) / 2,
+      seconds: recent[(recent.length - 1) >> 1],
     })
+  }
+})
+
+test('an unmeasured first reply never jumps early at Overdrive', async () => {
+  // Live Jev at about 110 ms: assuming 0.3 s jumped on the first reply of all
+  // 18 runs that started at Overdrive, about 200 ms before the window opened.
+  for (let i = 1; i <= 18; i++) {
+    const seed = (0x9e3779b1 * i + 5 + 777) >>> 0
+    for (const latency of [100, 160]) {
+      const { run, queries } = await idealJev(seed, 5, () => latency)
+      const first = run.world.obstacles[0]
+      assert.equal(run.rows[0].action, 'WAIT')
+      assert.equal(queries[0].state.previousRoundTrip, undefined)
+      assert(first.lastTakeoffTick! >= first.firstSafe)
+    }
   }
 })
