@@ -217,7 +217,8 @@ test('provider contract sends only the snapshot and one choice; rejects invalid 
   assert.equal(body.state.snapshot.distancePx, state.distancePx)
   assert.equal(body.state.previousRoundTrip, null)
   assert.equal(
-    body.state.cactusCrossingSeconds.frontContact,
+    body.state.eventsInTimeOrder.find((e) => e.event === 'cactus reaches nose')
+      ?.afterSeconds,
     Math.round((1000 * state.distancePx) / state.speedPxS) / 1000,
   )
   assert.equal(
@@ -308,25 +309,30 @@ test('decision briefing counts both widths and subtracts measured delay only onc
     previousRoundTrip: { source: 'decision' as const, seconds: 1 },
   }
   const body = systemOneBody('jev-1.14.0', state)
-  assert.deepEqual(body.state.cactusCrossingSeconds, {
-    frontContact: 0.844,
-    centersAligned: 1.013,
-    rearClears: 1.182,
-  })
-  assert.deepEqual(body.state.jumpSecondsFromTakeoff, {
-    apex: 0.518,
-    landing: 1.035,
-  })
-  assert.equal(body.state.crossingClock, 'from estimated reply arrival')
-  assert.equal(body.state.estimatedGapInDinoLengths, 3.9)
-  assert.equal(body.state.secondsUntilAnotherAnswerAfterThisOne, 1)
+  assert.deepEqual(body.state.eventsInTimeOrder, [
+    { afterSeconds: 0.518, event: 'jump reaches apex' },
+    { afterSeconds: 0.844, event: 'cactus reaches nose' },
+    { afterSeconds: 1, event: 'another answer could arrive' },
+    { afterSeconds: 1.013, event: 'centers align' },
+    { afterSeconds: 1.035, event: 'feet land' },
+    { afterSeconds: 1.182, event: 'tail clears cactus' },
+  ])
   const coldStart = systemOneBody('jev-1.14.0', {
     ...state,
     previousRoundTrip: { source: 'unlock', seconds: 1.5 },
   })
   assert.equal(coldStart.state.previousRoundTrip, null)
-  assert.equal(coldStart.state.cactusCrossingSeconds.frontContact, 1.844)
-  assert.equal(coldStart.state.secondsUntilAnotherAnswerAfterThisOne, null)
+  assert.equal(
+    coldStart.state.eventsInTimeOrder.find(
+      (e) => e.event === 'cactus reaches nose',
+    )?.afterSeconds,
+    1.844,
+  )
+  assert(
+    !coldStart.state.eventsInTimeOrder.some(
+      (e) => e.event === 'another answer could arrive',
+    ),
+  )
   const q = { runId: crypto.randomUUID(), seq: 1, obstacleId: 1, state }
   assert(validQuery(q))
   assert(

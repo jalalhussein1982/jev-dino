@@ -82,42 +82,46 @@ export function systemOneBody(model: string, state: Snapshot) {
   const overlap = (state.cactusWidthPx + state.dinoWidthPx) / state.speedPxS
   const apex = state.jumpVelocityPxS / state.gravityPxS2
   const seconds = (n: number) => Math.round(n * 1000) / 1000
+  const events = [
+    { time: entry, event: 'cactus reaches nose' },
+    { time: entry + overlap / 2, event: 'centers align' },
+    { time: entry + overlap, event: 'tail clears cactus' },
+    { time: apex, event: 'jump reaches apex' },
+    { time: 2 * apex, event: 'feet land' },
+  ]
+  if (previousRoundTrip) {
+    events.push({
+      time: Math.max(0.3, delay),
+      event: 'another answer could arrive',
+    })
+  }
+  events.sort((a, b) => a.time - b.time)
   return {
     model,
     state: {
       snapshot: physics,
       previousRoundTrip: previousRoundTrip ?? null,
-      crossingClock: previousRoundTrip
-        ? 'from estimated reply arrival'
-        : 'from snapshot; reply delay unknown',
-      estimatedGapInDinoLengths:
-        Math.round(((entry * state.speedPxS) / state.dinoWidthPx) * 10) / 10,
-      secondsUntilAnotherAnswerAfterThisOne: previousRoundTrip
-        ? seconds(Math.max(0.3, delay))
-        : null,
-      cactusCrossingSeconds: {
-        frontContact: seconds(entry),
-        centersAligned: seconds(entry + overlap / 2),
-        rearClears: seconds(entry + overlap),
-      },
-      jumpSecondsFromTakeoff: {
-        apex: seconds(apex),
-        landing: seconds(2 * apex),
-      },
+      timelineOrigin: previousRoundTrip
+        ? 'estimated reply arrival'
+        : 'capture time; no latency sample yet',
+      eventsInTimeOrder: events.map((e) => ({
+        afterSeconds: seconds(e.time),
+        event: e.event,
+      })),
     },
     questions: {
       action: {
         type: 'choice',
         instructions:
-          'Should the dinosaur jump now or wait? Pick one action to survive this cactus. ' +
-          'Use the estimated situation WHEN THIS ANSWER ARRIVES: estimatedGapInDinoLengths and cactusCrossingSeconds. ' +
-          'The snapshot was captured earlier. The world is moving. A WAIT spends another decision cycle. ' +
-          'When another answer is forecast after frontContact, prefer JUMP if this jump can span the cactus. ' +
-          'Otherwise aim to pass the cactus near the apex. Allow room for the tail to clear. ' +
-          'Feet rise from ground as v*t - g*t*t/2 using seconds since takeoff.',
+          'Should the dinosaur jump now or wait? Read eventsInTimeOrder from earliest to latest. ' +
+          'The jump events describe the same fixed arc starting on this reply; the cactus keeps moving. ' +
+          'If feet land BEFORE the tail clears the cactus, it is too early. WAIT for a closer snapshot. ' +
+          'If the cactus passes under the jump around its apex and the tail clears BEFORE the feet land, JUMP. ' +
+          'Feet must stay above cactusHeightPx across the whole crossing. At t seconds since takeoff the height is v*t - g*t*t/2. ' +
+          'Another answer takes time; act on a good opportunity now.',
         criteria: {
-          JUMP: 'The cactus is approaching within one jump. Jump now if waiting another answer risks hitting it. If already very close, attempt the jump.',
-          WAIT: 'There is time for another answer before contact AND jumping now would land too soon to clear the cactus.',
+          JUMP: 'Take off on this reply. The crossing fits inside this jump, with the dinosaur airborne over the cactus.',
+          WAIT: 'Stay grounded. This jump would be too early, descending into the cactus or landing before its tail clears.',
         },
       },
     },
