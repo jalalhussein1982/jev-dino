@@ -1,0 +1,4 @@
+project_id = "jev-dino"
+
+[functions.jev-decision]
+verify_jwt = false

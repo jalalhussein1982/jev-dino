@@ -1,0 +1,267 @@
+import { STEP_MS, World } from './physics'
+import type { Answer, Query } from '../supabase/functions/jev-decision/contract'
+
+export type Mode = 'jev' | 'human'
+export type Adapter = (q: Query) => Promise<Answer>
+export type Outcome =
+  'pending' | 'received' | 'applied' | 'discarded' | 'timed out' | 'failed'
+export interface Row {
+  seq: number
+  obstacleId: number
+  level: number
+  snapshotTick: number
+  sent: number
+  outcome: Outcome
+  action?: Answer['action']
+  model?: string
+  apiMs?: number
+  rttMs?: number
+  actedMs?: number
+  marginMs?: number
+  earlyMs?: number
+  atTick?: number
+  atEnd?: string
+  detail?: string
+}
+export class DecisionError extends Error {
+  constructor(
+    message: string,
+    readonly timedOut = false,
+  ) {
+    super(message)
+  }
+}
+export const SAMPLE_MS = 300
+export class Run {
+  readonly id = crypto.randomUUID()
+  readonly world: World
+  rows: Row[] = []
+  busy?: Row
+  ended = ''
+  nextSample = 0
+  manual = false
+  constructor(
+    seed: number,
+    level: number,
+    readonly mode: Mode,
+    readonly adapter: Adapter,
+    readonly limit = 48,
+    readonly clock = () => performance.now(),
+    readonly notify = () => {},
+  ) {
+    this.world = new World(seed, level)
+  }
+  stop(reason: string) {
+    if (this.ended) return
+    this.ended = reason
+    if (this.busy) {
+      this.busy.atEnd = reason
+      if (this.busy.outcome === 'received') this.busy.outcome = 'discarded'
+    }
+    this.manual = false
+    this.notify()
+  }
+  input() {
+    if (this.mode === 'human' && !this.ended && this.world.grounded)
+      this.manual = true
+  }
+  private async request(row: Row, q: Query) {
+    try {
+      const a = await this.adapter(q)
+      if (
+        a.runId !== this.id ||
+        a.seq !== q.seq ||
+        a.obstacleId !== q.obstacleId ||
+        !['WAIT', 'JUMP'].includes(a.action) ||
+        !Number.isFinite(a.apiMs) ||
+        a.apiMs < 0 ||
+        typeof a.model !== 'string' ||
+        !a.model.trim()
+      )
+        throw new DecisionError('Invalid decision response')
+      row.rttMs = this.clock() - row.sent
+      Object.assign(row, { apiMs: a.apiMs, model: a.model, action: a.action })
+      if (this.ended || this.world.obstacle.id !== row.obstacleId) {
+        row.outcome = 'discarded'
+        this.busy = undefined
+      } else row.outcome = 'received'
+    } catch (error) {
+      row.rttMs = this.clock() - row.sent
+      row.outcome =
+        error instanceof DecisionError && error.timedOut
+          ? 'timed out'
+          : 'failed'
+      row.detail =
+        error instanceof Error ? error.message : 'Decision request failed'
+      this.busy = undefined
+      this.stop(row.detail)
+    }
+    this.notify()
+  }
+  step() {
+    if (this.ended) return
+    const w = this.world,
+      row = this.busy
+    if (row?.outcome === 'received') {
+      this.busy = undefined
+      if (w.obstacle.id !== row.obstacleId || !w.grounded)
+        row.outcome = 'discarded'
+      else {
+        row.atTick = w.tick
+        row.outcome = 'applied'
+        row.actedMs = this.clock() - row.sent
+        if (row.action === 'JUMP') {
+          w.jump()
+          row.marginMs = (w.obstacle.lastSafe - w.tick) * STEP_MS
+          if (w.tick < w.obstacle.firstSafe)
+            row.earlyMs = (w.obstacle.firstSafe - w.tick) * STEP_MS
+        }
+      }
+    }
+    if (this.manual) {
+      w.jump()
+      this.manual = false
+    }
+    w.step()
+    if (w.end) {
+      this.stop(w.end)
+      return
+    }
+    if (this.mode !== 'jev' || this.busy || !w.grounded || !w.visible) return
+    if (this.rows.length >= this.limit) {
+      this.stop('Decision limit')
+      return
+    }
+    const now = this.clock()
+    if (now < this.nextSample) return
+    const seq = this.rows.length + 1,
+      obstacleId = w.obstacle.id
+    const pending: Row = {
+      seq,
+      obstacleId,
+      level: w.level,
+      snapshotTick: w.tick,
+      sent: now,
+      outcome: 'pending',
+    }
+    this.nextSample = now + SAMPLE_MS
+    this.busy = pending
+    this.rows.push(pending)
+    void this.request(pending, {
+      runId: this.id,
+      seq,
+      obstacleId,
+      state: w.snapshot(),
+    })
+  }
+}
+export function margin(r?: Row) {
+  if (r?.earlyMs !== undefined)
+    return `too early by ${Math.round(r.earlyMs)} ms`
+  if (r?.marginMs === undefined) return 'unavailable'
+  const n = Math.round(Math.abs(r.marginMs))
+  return r.marginMs < 0 ? `late by ${n} ms` : `${n} ms to spare`
+}
+export function summaries(run: Run) {
+  return Array.from(new Set(run.world.obstacles.map((o) => o.level))).map(
+    (level) => {
+      const rows = run.rows.filter((r) => r.level === level)
+      const samples = rows
+        .flatMap((r) => (r.apiMs === undefined ? [] : [r.apiMs]))
+        .sort((a, b) => a - b)
+      const obs = run.world.obstacles.filter(
+        (o) => o.level === level && o.outcome !== 'ahead',
+      )
+      const n = samples.length,
+        mid = Math.floor(n / 2)
+      return {
+        level,
+        count: rows.length,
+        samples: n,
+        median: n
+          ? (samples[mid] + samples[Math.floor((n - 1) / 2)]) / 2
+          : undefined,
+        p95: n ? samples[Math.ceil(n * 0.95) - 1] : undefined,
+        cleared: obs.filter((o) => o.outcome === 'cleared').length,
+        attempted: obs.length,
+        windowMs: obs.length
+          ? obs.reduce(
+              (v, o) => v + (o.lastSafe - o.firstSafe + 1) * STEP_MS,
+              0,
+            ) / obs.length
+          : undefined,
+      }
+    },
+  )
+}
+export function csv(run: Run) {
+  const header = [
+    'kind',
+    'run_id',
+    'seed',
+    'mode',
+    'level',
+    'sequence',
+    'obstacle_id',
+    'model',
+    'action',
+    'api_ms',
+    'browser_round_trip_ms',
+    'acted_ms',
+    'jump_margin_ms',
+    'too_early_ms',
+    'disposition',
+    'run_end_while_pending',
+    'obstacle_outcome',
+    'snapshot_tick',
+    'action_tick',
+    'earliest_safe_tick',
+    'latest_safe_tick',
+    'run_end',
+    'detail',
+  ]
+  const records: unknown[][] = []
+  for (const o of run.world.obstacles) {
+    const rows = run.rows.filter((r) => r.obstacleId === o.id)
+    for (const r of rows.length ? rows : [undefined]) {
+      records.push([
+        r ? 'decision' : 'obstacle',
+        run.id,
+        run.world.seed,
+        run.mode,
+        o.level,
+        r?.seq,
+        o.id,
+        r?.model,
+        r?.action,
+        r?.apiMs,
+        r?.rttMs,
+        r?.actedMs,
+        r?.marginMs,
+        r?.earlyMs,
+        r?.outcome,
+        r?.atEnd,
+        o.outcome,
+        r?.snapshotTick,
+        r?.atTick,
+        o.firstSafe,
+        o.lastSafe,
+        run.ended,
+        r?.detail,
+      ])
+    }
+  }
+  return [header, ...records]
+    .map((line) =>
+      line
+        .map((v) => {
+          const s =
+            typeof v === 'string' && /^[=+@\-\t\r]/.test(v)
+              ? "'" + v
+              : String(v ?? '')
+          return '"' + s.replaceAll('"', '""') + '"'
+        })
+        .join(','),
+    )
+    .join('\r\n')
+}
